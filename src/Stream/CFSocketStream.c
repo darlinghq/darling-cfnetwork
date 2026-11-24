@@ -3233,12 +3233,18 @@ _SocketStreamConnect_NoLock(_CFSocketStreamContext* ctxt, CFDataRef address) {
 	Boolean result = FALSE;
 	CFArrayRef loops[3] = {ctxt->_readloops, ctxt->_writeloops, ctxt->_sharedloops};
 	
-	/* Now schedule the socket on all loops and modes */
-	for (i = 0; i < (sizeof(loops) / sizeof(loops[0])); i++)
-		_CFTypeScheduleOnMultipleRunLoops(ctxt->_socket, loops[i]);
-		
 	/* Start the connect */
 	if ((result = (CFSocketConnectToAddress(ctxt->_socket, address, -1.0) == kCFSocketSuccess))) {
+		
+		/*
+		 ** QUIRK: schedule only once connect() has started. Linux
+		 ** reports a TCP socket that has not started connecting as writable,
+		 ** so scheduling first gets a connect callback without an error before
+		 ** the connect has finished: a refused connection then looks open and
+		 ** fails on the first write, and the next address is never tried.
+		 */
+		for (i = 0; i < (sizeof(loops) / sizeof(loops[0])); i++)
+			_CFTypeScheduleOnMultipleRunLoops(ctxt->_socket, loops[i]);
 		
 		memset(&ctxt->_error, 0, sizeof(ctxt->_error));
 		
