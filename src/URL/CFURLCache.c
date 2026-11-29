@@ -240,8 +240,24 @@ CFURLCacheRef CFURLCacheCreate(CFAllocatorRef allocator, size_t memoryCapacity, 
         .equal = &cacheEntryEqual,
         .hash = &cacheEntryHash
     });
+    // a relative or empty path names a directory under the
+    // default cache location, never one under the working directory.
+    CFStringRef resolved = NULL;
+    if (path && !CFStringHasPrefix(path, CFSTR("/"))) {
+        const char* cacheDir = getenv("CACHEDIR");
+        if (cacheDir) {
+            resolved = CFStringGetLength(path) == 0
+                ? CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%s/NSURLCache"), cacheDir)
+                : CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%s/NSURLCache/%@"), cacheDir, path);
+        }
+        path = resolved;
+    }
+
     if (path) {
         cache->path = (CFStringRef)CFRetain(path);
+        if (resolved) {
+            CFRelease(resolved);
+        }
         if (!_CFFSCheckCreateDirectory(path)) {
             CFRelease(cache);
             return NULL;
