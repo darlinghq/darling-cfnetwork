@@ -1102,7 +1102,9 @@ static Boolean evictCacheEntriesToFitResponse(_CFURLCache* cache,
 }
 
 static void cacheLog(_CFURLCache* cache, CFStringRef format, ...) {
-    if (cache->disableLog != 0) {
+    // opt-in, as the messages name the cached URLs, which may carry
+    // credentials, and macOS prints nothing.
+    if (cache->disableLog != 0 || !getenv("CFURLCACHE_LOG")) {
         return;
     }
 
