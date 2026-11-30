@@ -479,7 +479,9 @@ Boolean _CFURLCacheAddCachedResponseForRequest(CFURLCacheRef cache,
         entry->cachedResponse = (CFCachedURLResponseRef)CFRetain(cachedResponse);
 
         CFCachedURLStoragePolicy policy = CFCachedURLResponseGetStoragePolicy(cachedResponse);
-        if (policy == CFURLCacheStorageAllowed) {
+        // a cache without a directory keeps its entries in memory; its
+        // file names would otherwise resolve against the working directory.
+        if (policy == CFURLCacheStorageAllowed && cache->path) {
             if (!createCacheEntryPaths(cache, entry)) {
                 break;
             }
