@@ -1,5 +1,6 @@
 // guest test: a cache created with a relative or empty path
-// keeps its files under $CACHEDIR/NSURLCache, not in the working directory.
+// keeps its files under $CACHEDIR/NSURLCache, not in the working directory; a
+// cache without a directory keeps the responses it stores in memory.
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -10,6 +11,14 @@
 typedef struct _CFURLCache* CFURLCacheRef;
 extern CFURLCacheRef CFURLCacheCreate(CFAllocatorRef, size_t, size_t, CFStringRef);
 extern CFStringRef _CFURLCacheCopyCacheDirectory(CFURLCacheRef);
+typedef const struct _CFURLRequest* CFURLRequestRef;
+typedef const struct _CFURLResponse* CFURLResponseRef;
+typedef struct _CFCachedURLResponse* CFCachedURLResponseRef;
+extern CFURLRequestRef CFURLRequestCreate(CFAllocatorRef, CFURLRef, CFIndex, CFTimeInterval);
+extern CFURLResponseRef CFURLResponseCreate(CFAllocatorRef, CFURLRef, CFStringRef, int64_t, CFStringRef);
+extern CFCachedURLResponseRef CFCachedURLResponseCreate(CFAllocatorRef, CFURLResponseRef, CFTypeRef, CFDictionaryRef, CFIndex);
+extern Boolean CFURLCacheAddCachedResponseForRequest(CFURLCacheRef, CFCachedURLResponseRef, CFURLRequestRef);
+extern CFCachedURLResponseRef CFURLCacheCopyResponseForRequest(CFURLCacheRef, CFURLRequestRef);
 
 static int failures;
 
@@ -54,6 +63,24 @@ static void check(const char* root, CFStringRef path, const char* expected, cons
     }
 }
 
+static void storeWithoutDirectory(void)
+{
+    CFURLCacheRef cache = CFURLCacheCreate(kCFAllocatorDefault, 1 << 20, 4 << 20, NULL);
+    CFURLRef url = CFURLCreateWithString(kCFAllocatorDefault, CFSTR("http://example.org/"), NULL);
+    CFURLRequestRef request = CFURLRequestCreate(kCFAllocatorDefault, url, 0, 60);
+    CFURLResponseRef response = CFURLResponseCreate(kCFAllocatorDefault, url, CFSTR("text/plain"), 4, NULL);
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8*)"body", 4);
+    CFCachedURLResponseRef cached = CFCachedURLResponseCreate(kCFAllocatorDefault, response, data, NULL, 0 /* allowed */);
+
+    expect(cache && CFURLCacheAddCachedResponseForRequest(cache, cached, request),
+           "a cache without a directory stores a response");
+    CFCachedURLResponseRef found = cache ? CFURLCacheCopyResponseForRequest(cache, request) : NULL;
+    expect(found != NULL, "the stored response is found in memory");
+    if (found) {
+        CFRelease(found);
+    }
+}
+
 int main(void)
 {
     char rootTemplate[] = "/tmp/cfurlcache-root.XXXXXX";
@@ -65,6 +92,8 @@ int main(void)
 
     check(root, CFSTR(""), "NSURLCache", "an empty path uses the default directory");
     check(root, CFSTR("Responses"), "NSURLCache/Responses", "a relative path lives under the default directory");
+    unsetenv("CACHEDIR");
+    storeWithoutDirectory();
     expect(isEmpty(work), "nothing is written to the working directory");
 
     char command[256];
