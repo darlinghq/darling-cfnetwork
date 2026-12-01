@@ -179,10 +179,10 @@ static CONST_STRING_DECL(_kCFStreamPropertyWriteCancel, "_kCFStreamPropertyWrite
 #if defined(__MACH__) || defined(APPORTABLE)
 extern const CFStringRef kCFStreamPropertyAutoErrorOnSystemChange;
 CONST_STRING_DECL(kCFStreamPropertySocketSSLContext, "kCFStreamPropertySocketSSLContext")
-// GUESS: the documentation gives no string value and the constant was not probed on macOS; the value is the symbol name, as for
-// the other stream property keys. Only the key is defined: copying a property under it returns NULL, although the
-// stream holds its context (a CFData wrapper of the SSLContextRef) under kCFStreamPropertySocketSSLContext. An application
-// that reads the context through the public key finds none.
+// There is no documented string value; macOS 26.7.3 and 10.14.4 report the symbol name, as for the other stream property keys
+// (black-box observation of the exported constant). A copy of the property answers the SSLContextRef itself, whereas
+// kCFStreamPropertySocketSSLContext answers a CFData wrapping the pointer (see _SocketStreamCopyProperty; the stream keeps
+// only the wrapper). Test: tests/cfsocketstream-ssl-context-key.c
 CONST_STRING_DECL(kCFStreamPropertySSLContext, "kCFStreamPropertySSLContext")
 CONST_STRING_DECL(_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate, "_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate")
 #else
@@ -1373,6 +1373,17 @@ _SocketStreamCopyProperty(CFTypeRef stream, CFStringRef propertyName, _CFSocketS
 					result = trust;
 				else if (trust)
 					CFRelease(trust);
+			}
+		}
+
+		/* The context itself, where the socket-context key answers the CFData that wraps it. */
+		else if (CFEqual(kCFStreamPropertySSLContext, propertyName)) {
+
+			CFDataRef wrapper = (CFDataRef)CFDictionaryGetValue(ctxt->_properties, kCFStreamPropertySocketSSLContext);
+			if (wrapper && CFDataGetLength(wrapper) == sizeof(SSLContextRef)) {
+				SSLContextRef context = *((SSLContextRef*)CFDataGetBytePtr(wrapper));
+				if (context)
+					result = CFRetain(context);
 			}
 		}
 
