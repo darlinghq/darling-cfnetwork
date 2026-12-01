@@ -179,6 +179,11 @@ static CONST_STRING_DECL(_kCFStreamPropertyWriteCancel, "_kCFStreamPropertyWrite
 #if defined(__MACH__) || defined(APPORTABLE)
 extern const CFStringRef kCFStreamPropertyAutoErrorOnSystemChange;
 CONST_STRING_DECL(kCFStreamPropertySocketSSLContext, "kCFStreamPropertySocketSSLContext")
+// There is no documented string value; macOS 26.7.3 and 10.14.4 report the symbol name, as for the other stream property keys
+// (black-box observation of the exported constant). A copy of the property answers the SSLContextRef itself, whereas
+// kCFStreamPropertySocketSSLContext answers a CFData wrapping the pointer (see _SocketStreamCopyProperty; the stream keeps
+// only the wrapper). Test: tests/cfsocketstream-ssl-context-key.c
+CONST_STRING_DECL(kCFStreamPropertySSLContext, "kCFStreamPropertySSLContext")
 CONST_STRING_DECL(_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate, "_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate")
 #else
 /* On Mach these live in CF for historical reasons, even though they are declared in CFNetwork */
@@ -1368,6 +1373,17 @@ _SocketStreamCopyProperty(CFTypeRef stream, CFStringRef propertyName, _CFSocketS
 					result = trust;
 				else if (trust)
 					CFRelease(trust);
+			}
+		}
+
+		/* The context itself, where the socket-context key answers the CFData that wraps it. */
+		else if (CFEqual(kCFStreamPropertySSLContext, propertyName)) {
+
+			CFDataRef wrapper = (CFDataRef)CFDictionaryGetValue(ctxt->_properties, kCFStreamPropertySocketSSLContext);
+			if (wrapper && CFDataGetLength(wrapper) == sizeof(SSLContextRef)) {
+				SSLContextRef context = *((SSLContextRef*)CFDataGetBytePtr(wrapper));
+				if (context)
+					result = CFRetain(context);
 			}
 		}
 

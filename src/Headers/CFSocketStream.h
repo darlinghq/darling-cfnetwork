@@ -125,6 +125,18 @@ extern const CFStringRef kCFStreamPropertySSLPeerTrust               AVAILABLE_M
 extern const CFStringRef kCFStreamPropertySSLSettings                AVAILABLE_MAC_OS_X_VERSION_10_4_AND_LATER;
 
 /*
+ *  kCFStreamPropertySSLContext
+ *
+ *  Discussion:
+ *    Stream property key for the TLS context of a stream. Once the stream has
+ *    a context (a security level or SSL settings was set and the stream was
+ *    opened), a copy of the property is the SSLContextRef, which the caller
+ *    releases; before that it is NULL. Exported by CFNetwork on macOS, but
+ *    not declared in its public headers.
+ */
+extern const CFStringRef kCFStreamPropertySSLContext;
+
+/*
  *  kCFStreamSSLLevel
  *  
  *  Discussion:
