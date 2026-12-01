@@ -179,6 +179,11 @@ static CONST_STRING_DECL(_kCFStreamPropertyWriteCancel, "_kCFStreamPropertyWrite
 #if defined(__MACH__) || defined(APPORTABLE)
 extern const CFStringRef kCFStreamPropertyAutoErrorOnSystemChange;
 CONST_STRING_DECL(kCFStreamPropertySocketSSLContext, "kCFStreamPropertySocketSSLContext")
+// GUESS: the documentation gives no string value and the constant was not probed on macOS; the value is the symbol name, as for
+// the other stream property keys. Only the key is defined: copying a property under it returns NULL, although the
+// stream holds its context (a CFData wrapper of the SSLContextRef) under kCFStreamPropertySocketSSLContext. An application
+// that reads the context through the public key finds none.
+CONST_STRING_DECL(kCFStreamPropertySSLContext, "kCFStreamPropertySSLContext")
 CONST_STRING_DECL(_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate, "_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate")
 #else
 /* On Mach these live in CF for historical reasons, even though they are declared in CFNetwork */

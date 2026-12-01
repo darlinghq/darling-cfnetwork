@@ -125,6 +125,16 @@ extern const CFStringRef kCFStreamPropertySSLPeerTrust               AVAILABLE_M
 extern const CFStringRef kCFStreamPropertySSLSettings                AVAILABLE_MAC_OS_X_VERSION_10_4_AND_LATER;
 
 /*
+ *  kCFStreamPropertySSLContext
+ *
+ *  Discussion:
+ *    Stream property key for the TLS context of a stream. GUESS: Darling
+ *    defines the key only; a copy of the property under it returns NULL (the
+ *    context is held under kCFStreamPropertySocketSSLContext).
+ */
+extern const CFStringRef kCFStreamPropertySSLContext;
+
+/*
  *  kCFStreamSSLLevel
  *  
  *  Discussion:
