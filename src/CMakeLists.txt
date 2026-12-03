@@ -90,7 +90,6 @@ set(cfnetwork_sources
 	#NetServices/CFNetServiceMonitor.c
 	#NetServices/CFNetServiceBrowser.c
 	#security_cdsa_utils.c
-	dnssd_stub.c
 	constants.m
 
 	URL/NSURLAuthenticationChallenge.m
