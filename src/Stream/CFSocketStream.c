@@ -41,6 +41,8 @@
 // For _CFNetworkUserAgentString()
 #include "CFHTTPInternal.h" 
 
+#include <limits.h>
+#include <unistd.h>
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -6995,89 +6997,61 @@ _CFSocketStreamCreatePair(CFAllocatorRef alloc, CFStringRef host, UInt32 port, C
 	}
 }
 
+// A bound pair is a read stream and a write stream joined to each other: what is written to the write stream is
+// read from the read stream. Both are returned unopened. The two ends are the two halves of a connected local socket
+// pair, each wrapped by a socket stream that closes its socket together with the stream.
 CF_EXPORT void CFStreamCreateBoundPair(CFAllocatorRef alloc, CFReadStreamRef *readStream, CFWriteStreamRef *writeStream, CFIndex transferBufferSize)
 {
 	int sockets[2] = { -1, -1 };
 	CFReadStreamRef rStream = NULL;
 	CFWriteStreamRef wStream = NULL;
+
 	if (readStream) {
 		*readStream = NULL;
 	}
 	if (writeStream) {
-		*readStream = NULL;
+		*writeStream = NULL;
 	}
 
-	do {
-
-		if (pipe(sockets) < 0) {
-			break;
-		}
-
-		if (setsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &transferBufferSize, sizeof(transferBufferSize)) < 0) {
-			break;
-		}
-		if (setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &transferBufferSize, sizeof(transferBufferSize)) < 0) {
-			break;
-		}
-
-		if (setsockopt(sockets[1], SOL_SOCKET, SO_RCVBUF, &transferBufferSize, sizeof(transferBufferSize)) < 0) {
-			break;
-		}
-		if (setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUF, &transferBufferSize, sizeof(transferBufferSize)) < 0) {
-			break;
-		}
-
-		_CFSocketStreamContext *ctxt = _SocketStreamCreateContext(alloc);
-
-		if (ctxt) {
-			CFDataRef wrapper = CFDataCreate(alloc, (const void*)(&sockets[0]), sizeof(int));
-			if (!wrapper) {
-				_SocketStreamDestroyContext_NoLock(alloc, ctxt);
-				break;
-			} else {
-				CFDictionaryAddValue(ctxt->_properties, kCFStreamPropertySocketNativeHandle, wrapper);
-				__CFBitSet(ctxt->_flags, kFlagBitCreatedNative);
-				CFRelease(wrapper);
-				
-				CFDictionaryAddValue(ctxt->_properties, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
-				rStream = CFReadStreamCreate(alloc, (const CFReadStreamCallBacks*)&kSocketReadStreamCallBacks, ctxt);
-				ctxt->_clientReadStream = rStream;
-
-				wStream = CFWriteStreamCreate(alloc, (const CFWriteStreamCallBacks*)&kSocketWriteStreamCallBacks, ctxt);
-				ctxt->_clientWriteStream = wStream;
-				
-				if (readStream && *readStream && writeStream && *writeStream) {
-					__CFBitSet(ctxt->_flags, kFlagBitShared);
-				}
-				
-				CFReadStreamScheduleWithRunLoop(rStream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
-				CFWriteStreamScheduleWithRunLoop(wStream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
-				CFReadStreamOpen(rStream);
-				CFWriteStreamOpen(wStream);
-			}
-		}
-		if (readStream) {
-			*readStream = rStream;
-		}
-		if (writeStream) {
-			*writeStream = wStream;
-		}
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) < 0) {
 		return;
-    } while (0);
-    if (sockets[0] == -1)
-    {
-    	close(sockets[0]);
-    }
-    if (sockets[1] == -1)
-    {
-    	close(sockets[1]);
-    }
-    if (rStream) {
-    	CFRelease(rStream);
-    }
-    if (wStream) {
-    	CFRelease(wStream);
-    }
+	}
+
+	if (transferBufferSize > 0 && transferBufferSize <= INT_MAX) {
+		int size = (int)transferBufferSize;
+		setsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+		setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+	}
+
+	CFStreamCreatePairWithSocket(alloc, sockets[0], &rStream, NULL);
+	CFStreamCreatePairWithSocket(alloc, sockets[1], NULL, &wStream);
+
+	if (rStream == NULL || wStream == NULL) {
+		if (rStream) {
+			CFRelease(rStream);
+		}
+		if (wStream) {
+			CFRelease(wStream);
+		}
+		close(sockets[0]);
+		close(sockets[1]);
+		return;
+	}
+
+	// the streams own their sockets from here on
+	CFReadStreamSetProperty(rStream, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
+	CFWriteStreamSetProperty(wStream, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
+
+	if (readStream) {
+		*readStream = rStream;
+	} else {
+		CFRelease(rStream);
+	}
+	if (writeStream) {
+		*writeStream = wStream;
+	} else {
+		CFRelease(wStream);
+	}
 }
 
 #pragma clang diagnostic pop
