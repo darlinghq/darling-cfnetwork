@@ -3,6 +3,7 @@
 // cache without a directory keeps the responses it stores in memory.
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,12 @@ static int isEmpty(const char* path)
     }
     closedir(dir);
     return empty;
+}
+
+static int removeEntry(const char* path, const struct stat* info, int type, struct FTW* position)
+{
+    (void)info; (void)type; (void)position;
+    return remove(path);
 }
 
 static void check(const char* root, CFStringRef path, const char* expected, const char* label)
@@ -96,8 +103,7 @@ int main(void)
     storeWithoutDirectory();
     expect(isEmpty(work), "nothing is written to the working directory");
 
-    char command[256];
-    snprintf(command, sizeof(command), "rm -rf '%s' '%s'", root, work);
-    system(command);
+    nftw(root, removeEntry, 8, FTW_DEPTH | FTW_PHYS);
+    nftw(work, removeEntry, 8, FTW_DEPTH | FTW_PHYS);
     return failures ? 1 : 0;
 }

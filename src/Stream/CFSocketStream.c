@@ -3237,11 +3237,13 @@ _SocketStreamConnect_NoLock(_CFSocketStreamContext* ctxt, CFDataRef address) {
 	if ((result = (CFSocketConnectToAddress(ctxt->_socket, address, -1.0) == kCFSocketSuccess))) {
 		
 		/*
-		 ** QUIRK: schedule only once connect() has started. Linux
-		 ** reports a TCP socket that has not started connecting as writable,
-		 ** so scheduling first gets a connect callback without an error before
-		 ** the connect has finished: a refused connection then looks open and
-		 ** fails on the first write, and the next address is never tried.
+		 ** Schedule the socket only once connect() has started. Linux reports a
+		 ** TCP socket that has not started connecting as writable, so scheduling
+		 ** first gets a connect callback without an error before the connect has
+		 ** finished: a refused connection then looks open and fails on the first
+		 ** write, and the next address is never tried
+		 ** (tests/cfsocketstream-connect-errors.c). This is a property of the
+		 ** host kernel's sockets, not of an Apple API.
 		 */
 		for (i = 0; i < (sizeof(loops) / sizeof(loops[0])); i++)
 			_CFTypeScheduleOnMultipleRunLoops(ctxt->_socket, loops[i]);

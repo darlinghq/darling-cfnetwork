@@ -1,4 +1,4 @@
-/* Copyright (C) 2026 Lubos Dolezel */
+/* Copyright (C) 2026 Darling Developers */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CFNetwork/CFNetwork.h>
 #include <errno.h>
