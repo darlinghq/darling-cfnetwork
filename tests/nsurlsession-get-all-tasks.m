@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 static int failures;
-static void check(const char *name, BOOL ok)
+static void report_check(const char *name, BOOL ok)
 {
     printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
     if (!ok)
@@ -48,9 +48,9 @@ int main(void)
             onDelegateQueue = [NSOperationQueue currentQueue] == queue;
             dispatch_semaphore_signal(done);
         }];
-        check("the handler is called", dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
-        check("the running task is listed", [seen containsObject:running]);
-        check("the handler runs on the delegate queue", onDelegateQueue);
+        report_check("the handler is called", dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        report_check("the running task is listed", [seen containsObject:running]);
+        report_check("the handler runs on the delegate queue", onDelegateQueue);
         [seen release];
 
         [running cancel];
@@ -61,7 +61,7 @@ int main(void)
             dispatch_semaphore_signal(done);
         }];
         dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
-        check("a cancelled task is not listed", remaining == 0);
+        report_check("a cancelled task is not listed", remaining == 0);
         [session invalidateAndCancel];
     }
     close(listener);

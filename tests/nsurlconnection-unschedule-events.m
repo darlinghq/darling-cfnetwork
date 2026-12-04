@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 static int failures;
-static void check(const char *name, BOOL ok)
+static void report_check(const char *name, BOOL ok)
 {
     printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
     if (!ok)
@@ -85,10 +85,10 @@ int main(void)
             while (collector->finished == 0 && collector->failed == 0 && [limit timeIntervalSinceNow] > 0)
                 [loop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
             if (round == 0) {
-                check("events queued while unscheduled are delivered after scheduling again",
+                report_check("events queued while unscheduled are delivered after scheduling again",
                       collector->responses == 1 && collector->finished == 1 && [collector->body length] == 5);
             } else if (collector->finished != 1 || collector->failed != 0) {
-                check("every round delivers", NO);
+                report_check("every round delivers", NO);
             }
             [connection release];
         }
@@ -106,7 +106,7 @@ int main(void)
             [connection release];
         }
         [NSThread sleepForTimeInterval:0.3];
-        check("cancelling while unscheduled does not crash", YES);
+        report_check("cancelling while unscheduled does not crash", YES);
     }
     puts(failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
