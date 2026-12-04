@@ -144,12 +144,12 @@ Boolean _CFHTTPParseContentTypeField(CFStringRef* textEncoding,
     static CFCharacterSetRef semicolonSet;
     static CFCharacterSetRef equalSignSet;
     static CFCharacterSetRef notSpaceSet;
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         semicolonSet = CFCharacterSetCreateWithCharactersInString(kCFAllocatorDefault, CFSTR(";"));
         equalSignSet = CFCharacterSetCreateWithCharactersInString(kCFAllocatorDefault, CFSTR("="));
         notSpaceSet = CFCharacterSetCreateInvertedSet(kCFAllocatorDefault, CFCharacterSetGetPredefined(kCFCharacterSetWhitespace));
-    });
+    CF_ONCE_END(once);
     CFRange found = CFRangeMake(0, 0);
     CFIndex length = CFStringGetLength(content_type);
     CFRange needle = CFRangeMake(0, length);

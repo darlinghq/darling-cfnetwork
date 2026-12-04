@@ -18,7 +18,6 @@ void CFURLCacheSetShared(CFURLCacheRef cache);
 CF_EXPORT
 Boolean CFURLCacheGetShared(CFURLCacheRef* cache); // CFRelease() cache
 
-CF_EXPORT
 // The capacities of the cache a process has before it sets one.
 #define kCFURLCacheDefaultMemoryCapacity 512000
 #define kCFURLCacheDefaultDiskCapacity 10000000

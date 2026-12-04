@@ -345,11 +345,11 @@ static void deliverFlushCompletion(void (^completionHandler)(void))
 {
     if (completionHandler == nil)
         return;
-    static dispatch_once_t once;
+    static __CFOnceToken once;
     static dispatch_queue_t queue;
-    dispatch_once(&once, ^{
+    CF_ONCE_BEGIN(once)
         queue = dispatch_queue_create("org.darlinghq.NSURLSession.work", DISPATCH_QUEUE_SERIAL);
-    });
+    CF_ONCE_END(once);
     dispatch_async(queue, completionHandler);
 }
 
@@ -444,8 +444,8 @@ static void deliverFlushCompletion(void (^completionHandler)(void))
 NSString *_NSURLSessionDefaultUserAgent(void)
 {
     static NSString *agent = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once;
+    CF_ONCE_BEGIN(once)
         NSString *name = [[NSProcessInfo processInfo] processName];
         NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
         if (version == nil)
@@ -455,7 +455,7 @@ NSString *_NSURLSessionDefaultUserAgent(void)
         uname(&host);
         agent = [[NSString alloc] initWithFormat:@"%@/%@ CFNetwork/%d.%d.%d Darwin/%s", name, version,
                  cfnetwork >> 16, (cfnetwork >> 8) & 0xff, cfnetwork & 0xff, host.release];
-    });
+    CF_ONCE_END(once);
     return agent;
 }
 
@@ -529,11 +529,11 @@ static BOOL isRedirectStatus(NSInteger status)
 static BOOL isValidHeaderField(NSString *name, NSString *value)
 {
     static NSCharacterSet *badNameCharacters, *badValueCharacters;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once;
+    CF_ONCE_BEGIN(once)
         badNameCharacters = [[NSCharacterSet characterSetWithCharactersInString:@"\r\n: \t"] retain];
         badValueCharacters = [[NSCharacterSet characterSetWithCharactersInString:@"\r\n"] retain];
-    });
+    CF_ONCE_END(once);
     return [name length] != 0 &&
         [name rangeOfCharacterFromSet:badNameCharacters].location == NSNotFound &&
         [value rangeOfCharacterFromSet:badValueCharacters].location == NSNotFound;

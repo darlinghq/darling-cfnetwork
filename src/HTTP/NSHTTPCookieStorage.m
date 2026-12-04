@@ -361,6 +361,7 @@ static pthread_mutex_t sharedStorageLock = PTHREAD_MUTEX_INITIALIZER;
     CFHTTPCookieStorageSetCookiesForURL(STORAGE, (CFArrayRef)cookiesAsCF(cookies), (CFURLRef)[request URL], (CFURLRef)[request mainDocumentURL]);
 }
 
+#if __BLOCKS__
 - (void)getCookiesForTask:(NSURLSessionTask *)task completionHandler:(void (^)(NSArray *))completionHandler
 {
     NSURL *url = [[task currentRequest] URL];
@@ -377,6 +378,7 @@ static pthread_mutex_t sharedStorageLock = PTHREAD_MUTEX_INITIALIZER;
     }
 }
 
+#endif /* __BLOCKS__ */
 #pragma mark - Partitions and policy properties
 
 // Darling's cookies belong to no partition (see -[NSHTTPCookie
@@ -384,6 +386,7 @@ static pthread_mutex_t sharedStorageLock = PTHREAD_MUTEX_INITIALIZER;
 // all of them. The policy properties (the SameSite context of a load) are not
 // applied: the storage does not enforce SameSite.
 
+#if __BLOCKS__
 - (void)_getCookiesForURL:(NSURL *)url mainDocumentURL:(NSURL *)mainDocumentURL partition:(NSString *)partition completionHandler:(void (^)(NSArray *))completionHandler
 {
     [self _getCookiesForURL:url mainDocumentURL:mainDocumentURL partition:partition policyProperties:nil completionHandler:completionHandler];
@@ -408,11 +411,13 @@ static pthread_mutex_t sharedStorageLock = PTHREAD_MUTEX_INITIALIZER;
     }
 }
 
+#endif /* __BLOCKS__ */
 - (void)_setCookies:(NSArray *)cookies forURL:(NSURL *)URL mainDocumentURL:(NSURL *)mainDocumentURL policyProperties:(NSDictionary *)properties
 {
     [self setCookies:cookies forURL:URL mainDocumentURL:mainDocumentURL];
 }
 
+#if __BLOCKS__
 // The storage writes its cookies out as they change, so they are saved
 // already; the handler is called before the method returns.
 - (void)_saveCookies:(dispatch_block_t)completionHandler
@@ -423,12 +428,14 @@ static pthread_mutex_t sharedStorageLock = PTHREAD_MUTEX_INITIALIZER;
     }
 }
 
+#endif /* __BLOCKS__ */
 #pragma mark - Change handlers
 
 // SPI. The handlers and the subscribed hosts belong to the CFNetwork storage, not to this object:
 // another storage object over the same storage replaces them and gets the same changes (macOS
 // 26.7.3). What they are called for is described in CFHTTPCookieStorage.c.
 
+#if __BLOCKS__
 - (void)_setCookiesChangedHandler:(void (^)(NSArray *addedCookies, NSString *domainForChangedCookie))handler onQueue:(dispatch_queue_t)queue
 {
     if (_internal == nil)
@@ -468,6 +475,7 @@ static pthread_mutex_t sharedStorageLock = PTHREAD_MUTEX_INITIALIZER;
 }
 
 // The hosts the handlers are called for; nil or an empty set stops them.
+#endif /* __BLOCKS__ */
 - (void)_setSubscribedDomainsForCookieChanges:(NSSet *)domainList
 {
     if (_internal == nil)

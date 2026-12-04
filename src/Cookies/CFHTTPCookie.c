@@ -81,10 +81,10 @@ static void __CFHTTPCookieInitialize(void) {
 }
 
 CFTypeID CFHTTPCookieGetTypeID(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once;
+    CF_ONCE_BEGIN(once)
         __CFHTTPCookieInitialize();
-    });
+    CF_ONCE_END(once);
     return __kCFHTTPCookieTypeID;
 }
 

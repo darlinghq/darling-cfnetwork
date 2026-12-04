@@ -166,7 +166,7 @@ static NSArray *nsEncodings(CFArrayRef cfEncodings)
     NSMutableArray *encodings = [NSMutableArray arrayWithCapacity:CFArrayGetCount(cfEncodings)];
     for (NSNumber *cfEncoding in (NSArray *)cfEncodings)
     {
-        [encodings addObject:@(CFStringConvertEncodingToNSStringEncoding([cfEncoding unsignedIntValue]))];
+        [encodings addObject:[NSNumber numberWithUnsignedInteger:CFStringConvertEncodingToNSStringEncoding([cfEncoding unsignedIntValue])]];
     }
     return encodings;
 }

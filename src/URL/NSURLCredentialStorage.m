@@ -67,11 +67,11 @@ static BOOL isStorable(NSURLCredential *credential)
 
 + (NSURLCredentialStorage *)sharedCredentialStorage
 {
-    static dispatch_once_t once;
+    static __CFOnceToken once;
     static NSURLCredentialStorage *shared;
-    dispatch_once(&once, ^{
+    CF_ONCE_BEGIN(once)
         shared = [[NSURLCredentialStorage alloc] init];
-    });
+    CF_ONCE_END(once);
     return shared;
 }
 

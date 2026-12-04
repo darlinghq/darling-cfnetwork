@@ -193,8 +193,8 @@ static void __CFURLRequestInitialize(void) {
 
 static CFStringRef CFURLRequestDefaultUserAgent() {
     static CFStringRef agent = NULL;
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         CFBundleRef bundle = CFBundleGetMainBundle();
         CFStringRef name = CFBundleGetValueForInfoDictionaryKey(bundle, kCFBundleExecutableKey);
         CFStringRef ver = CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("CFBundleShortVersionString"));
@@ -203,7 +203,7 @@ static CFStringRef CFURLRequestDefaultUserAgent() {
 #else
         agent = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%@/%@ CFNetwork/672.0.2 Darwin/13.0.0"), name, ver);
 #endif
-    });
+    CF_ONCE_END(once);
     return agent;
 }
 

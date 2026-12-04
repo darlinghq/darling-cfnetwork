@@ -48,10 +48,12 @@ struct __CFHTTPCookieStorage {
     CFRunLoopRef _runLoop;
     CFStringRef _runLoopMode;
     // the change handlers (SPI) and the hosts they are called for; see "Change handlers" below
+#if __BLOCKS__
     _CFHTTPCookieStorageCookiesAddedHandler _addedHandler;
     dispatch_queue_t _addedQueue;
     _CFHTTPCookieStorageCookiesRemovedHandler _removedHandler;
     dispatch_queue_t _removedQueue;
+#endif /* __BLOCKS__ */
     CFSetRef _subscribedHosts;
     // what the mutation in progress adds and removes, for the change handlers (NULL if there are none)
     CFMutableArrayRef _changeAdded;
@@ -67,10 +69,12 @@ static void __CFHTTPCookieStorageDeallocate(CFTypeRef cf) {
     free(item->_persistPath);
     if (item->_runLoop != NULL) CFRelease(item->_runLoop);
     if (item->_runLoopMode != NULL) CFRelease(item->_runLoopMode);
+#if __BLOCKS__
     if (item->_addedHandler != NULL) Block_release(item->_addedHandler);
     if (item->_addedQueue != NULL) dispatch_release(item->_addedQueue);
     if (item->_removedHandler != NULL) Block_release(item->_removedHandler);
     if (item->_removedQueue != NULL) dispatch_release(item->_removedQueue);
+#endif /* __BLOCKS__ */
     if (item->_subscribedHosts != NULL) CFRelease(item->_subscribedHosts);
     pthread_mutex_destroy(&item->_lock);
 }
@@ -94,10 +98,10 @@ static void __CFHTTPCookieStorageInitialize(void) {
 }
 
 CFTypeID CFHTTPCookieStorageGetTypeID(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once;
+    CF_ONCE_BEGIN(once)
         __CFHTTPCookieStorageInitialize();
-    });
+    CF_ONCE_END(once);
     return __kCFHTTPCookieStorageTypeID;
 }
 
@@ -120,10 +124,10 @@ CFHTTPCookieStorageRef __CFHTTPCookieStorageCreateInMemory(CFAllocatorRef alloca
 
 CFHTTPCookieStorageRef CFHTTPCookieStorageGetDefault() {
     static struct __CFHTTPCookieStorage *sharedStorage = NULL;
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         sharedStorage = _CFHTTPCookieStorageCreate(kCFAllocatorDefault, true);
-    });
+    CF_ONCE_END(once);
     return (CFHTTPCookieStorageRef)sharedStorage;
 }
 
@@ -505,10 +509,12 @@ static void __setCookie(CFHTTPCookieStorageRef storage, CFHTTPCookieRef cookie, 
 // Cookies a storage drops because they have expired are not reported.
 
 typedef struct {
+#if __BLOCKS__
     _CFHTTPCookieStorageCookiesAddedHandler addedHandler;
     dispatch_queue_t addedQueue;
     _CFHTTPCookieStorageCookiesRemovedHandler removedHandler;
     dispatch_queue_t removedQueue;
+#endif /* __BLOCKS__ */
     CFSetRef hosts;
     CFArrayRef added;
     CFArrayRef removed;
@@ -523,14 +529,17 @@ static void __beginChanges(CFHTTPCookieStorageRef storage) {
     if (storage->_subscribedHosts == NULL || CFSetGetCount(storage->_subscribedHosts) == 0) {
         return;
     }
+#if __BLOCKS__
     if (storage->_addedHandler != NULL) {
         storage->_changeAdded = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
     }
     if (storage->_removedHandler != NULL) {
         storage->_changeRemoved = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
     }
+#endif /* __BLOCKS__ */
 }
 
+#if __BLOCKS__
 // Lock held. Takes the recorded changes, with what is needed to report them once the lock is released.
 static void __takeChanges(CFHTTPCookieStorageRef storage, __CFHTTPCookieStorageChanges *changes) {
     memset(changes, 0, sizeof(*changes));
@@ -556,6 +565,13 @@ static void __takeChanges(CFHTTPCookieStorageRef storage, __CFHTTPCookieStorageC
     }
 }
 
+#else
+// Lock held. Without blocks there are no change handlers (they are a Mac OS X 10.9 interface): nothing is recorded.
+static void __takeChanges(CFHTTPCookieStorageRef storage, __CFHTTPCookieStorageChanges *changes) {
+    memset(changes, 0, sizeof(*changes));
+}
+
+#endif /* __BLOCKS__ */
 // QUIRK: a subscribed host is compared with the cookies' (lowercase) domains as it is, so a host
 // that is not in lowercase is told about no cookie. Not documented. Evidence: black-box observation
 // on macOS 26.7.3 (tier 2). Test: tests/nshttpcookiestorage-change-handlers.m, "uppercase host".
@@ -567,6 +583,7 @@ static Boolean __subscribedHostMatches(CFHTTPCookieRef cookie, CFStringRef host)
     return isLowercase && _CFHTTPCookieDomainMatchesHost(CFHTTPCookieGetDomain(cookie), host);
 }
 
+#if __BLOCKS__
 static dispatch_queue_t __handlerQueue(dispatch_queue_t queue) {
     return queue != NULL ? queue : dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
 }
@@ -659,6 +676,11 @@ void _CFHTTPCookieStorageSetCookiesRemovedHandler(CFHTTPCookieStorageRef storage
     if (oldQueue != NULL) dispatch_release(oldQueue);
 }
 
+#else
+static void __reportChanges(__CFHTTPCookieStorageChanges *changes) {
+}
+
+#endif /* __BLOCKS__ */
 void _CFHTTPCookieStorageSetSubscribedHosts(CFHTTPCookieStorageRef storage, CFSetRef hosts) {
     CFSetRef copy = hosts != NULL ? CFSetCreateCopy(kCFAllocatorDefault, hosts) : NULL;
     __lock(storage);
@@ -668,18 +690,46 @@ void _CFHTTPCookieStorageSetSubscribedHosts(CFHTTPCookieStorageRef storage, CFSe
     if (old != NULL) CFRelease(old);
 }
 
+#if !__BLOCKS__
+typedef struct {
+    CFHTTPCookieStorageRef storage;
+    CFHTTPCookieStorageChangeCallBack callBack;
+    void *info;
+} __CFHTTPCookieStorageNotification;
+
+static void __performNotification(CFRunLoopTimerRef timer, void *info) {
+    __CFHTTPCookieStorageNotification *note = info;
+    note->callBack(note->storage, note->info);
+    CFRelease(note->storage);
+    free(note);
+}
+#endif /* !__BLOCKS__ */
+
 // Called after the lock is released, with the run loop and mode the storage was scheduled with
 // (retained) or NULL: the callback is then called on that run loop, or else right away.
 static void __notifyChanged(CFHTTPCookieStorageRef storage, CFHTTPCookieStorageChangeCallBack callBack, void *info,
                             CFRunLoopRef runLoop, CFStringRef mode) {
     if (callBack != NULL) {
         if (runLoop != NULL) {
+#if __BLOCKS__
             CFRetain(storage);
             CFRunLoopPerformBlock(runLoop, mode, ^{
                 callBack(storage, info);
                 CFRelease(storage);
             });
             CFRunLoopWakeUp(runLoop);
+#else
+            // without blocks, a one-shot timer of the run loop performs the callback
+            __CFHTTPCookieStorageNotification *note = malloc(sizeof(*note));
+            note->storage = (CFHTTPCookieStorageRef)CFRetain(storage);
+            note->callBack = callBack;
+            note->info = info;
+            CFRunLoopTimerContext timerContext = { 0, note, NULL, NULL, NULL };
+            CFRunLoopTimerRef timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(), 0, 0, 0, __performNotification, &timerContext);
+            CFRunLoopAddTimer(runLoop, timer, mode);
+            CFRelease(timer);
+            CFRunLoopWakeUp(runLoop);
+#endif /* __BLOCKS__ */
         } else {
             callBack(storage, info);
         }

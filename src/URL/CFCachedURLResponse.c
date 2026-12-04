@@ -30,8 +30,10 @@ typedef struct _CFCachedURLResponse {
     // a mapping of the file at dataPath, made on demand
     CFDataRef mappedData;
     // what to run when the data comes to be kept in a file
+#if __BLOCKS__
     CFCachedURLResponseCallBackBlock fileBackedBlock;
     dispatch_queue_t fileBackedQueue;
+#endif /* __BLOCKS__ */
 } _CFCachedURLResponse;
 
 
@@ -57,18 +59,22 @@ static void cachedResponseDeallocate(CFTypeRef cf) {
     if (cachedResponse->mappedData != NULL) {
         CFRelease(cachedResponse->mappedData);
     }
+#if __BLOCKS__
     if (cachedResponse->fileBackedBlock != NULL) {
         Block_release(cachedResponse->fileBackedBlock);
         dispatch_release(cachedResponse->fileBackedQueue);
     }
+#endif /* __BLOCKS__ */
 }
 
+#if __BLOCKS__
 static void takeFileBackedCallBack(_CFCachedURLResponse* cachedResponse,
                                    CFCachedURLResponseCallBackBlock* block,
                                    dispatch_queue_t* queue);
 static void runFileBackedCallBack(CFCachedURLResponseRef cachedResponse,
                                   CFCachedURLResponseCallBackBlock block,
                                   dispatch_queue_t queue);
+#endif /* __BLOCKS__ */
 
 static CFTypeID cachedResponseTypeID = _kCFRuntimeNotATypeID;
 
@@ -215,8 +221,10 @@ Boolean _CFCachedURLResponseSetDataPath(CFCachedURLResponseRef cachedResponse,
                                         CFStringRef dataPath)
 {
     Boolean result = false;
+#if __BLOCKS__
     CFCachedURLResponseCallBackBlock block = NULL;
     dispatch_queue_t queue = NULL;
+#endif /* __BLOCKS__ */
     OSSpinLockLock(&cachedResponse->lock);
     do {
         if (!owner || cachedResponse->owner != owner) {
@@ -262,13 +270,17 @@ Boolean _CFCachedURLResponseSetDataPath(CFCachedURLResponseRef cachedResponse,
                 CFRelease(cachedResponse->mappedData);
                 cachedResponse->mappedData = NULL;
             }
+#if __BLOCKS__
             if (dataPath) {
                 takeFileBackedCallBack(cachedResponse, &block, &queue);
             }
+#endif /* __BLOCKS__ */
         }
     } while (0);
     OSSpinLockUnlock(&cachedResponse->lock);
+#if __BLOCKS__
     runFileBackedCallBack(cachedResponse, block, queue);
+#endif /* __BLOCKS__ */
     return result;
 }
 
@@ -389,6 +401,7 @@ CFDataRef _CFCachedURLResponseGetMemMappedData(CFCachedURLResponseRef cachedResp
     return result;
 }
 
+#if __BLOCKS__ /* the file backed callback is a Mac OS X 10.9 interface */
 void _CFCachedURLResponseSetBecameFileBackedCallBackBlock(CFCachedURLResponseRef cachedResponse,
                                                           CFCachedURLResponseCallBackBlock block,
                                                           dispatch_queue_t queue)
@@ -426,9 +439,11 @@ void _CFCachedURLResponseSetBecameFileBackedCallBackBlock(CFCachedURLResponseRef
     runFileBackedCallBack(cachedResponse, runBlock, runQueue);
 }
 
+#endif /* __BLOCKS__ */
 
 /* Private */
 
+#if __BLOCKS__
 // Called with the lock held: hands over the pending block, which runs once.
 static void takeFileBackedCallBack(_CFCachedURLResponse* cachedResponse,
                                    CFCachedURLResponseCallBackBlock* block,
@@ -456,6 +471,8 @@ static void runFileBackedCallBack(CFCachedURLResponseRef cachedResponse,
     });
     dispatch_release(queue);
 }
+
+#endif /* __BLOCKS__ */
 
 static Boolean loadCachedResponseData(CFCachedURLResponseRef cachedResponse, CFDataRef* data) {
     if (cachedResponse->data) {
