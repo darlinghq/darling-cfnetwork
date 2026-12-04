@@ -34,12 +34,12 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 
 + (NSURLSession *)sharedSession
 {
-    static dispatch_once_t once = 0L;
+    static __CFOnceToken once = 0L;
     static __NSCFURLSession *sharedSession = nil;
-    dispatch_once(&once, ^{
+    CF_ONCE_BEGIN(once)
         sharedSession = [[__NSCFURLSession alloc] initWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration] delegate:nil delegateQueue:nil];
         [sharedSession _markShared];
-    });
+    CF_ONCE_END(once);
     return sharedSession;
 }
 

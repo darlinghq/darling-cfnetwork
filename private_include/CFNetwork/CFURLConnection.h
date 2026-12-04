@@ -58,7 +58,9 @@ void CFURLConnectionSetHandler(CFURLConnectionRef connection, const CFURLConnect
 void CFURLConnectionScheduleWithRunLoop(CFURLConnectionRef connection, CFRunLoopRef runLoop, CFStringRef runLoopMode);
 void CFURLConnectionUnscheduleFromRunLoop(CFURLConnectionRef connection, CFRunLoopRef runLoop, CFStringRef runLoopMode);
 Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef *data, CFURLResponseRef *response, CFErrorRef *error);
+#if __BLOCKS__
 void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^)(CFURLResponseRef, CFDataRef, CFErrorRef));
+#endif /* __BLOCKS__ */
 void CFURLConnectionStart(CFURLConnectionRef connection);
 void CFURLConnectionCancel(CFURLConnectionRef connection);
 

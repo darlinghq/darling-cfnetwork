@@ -52,8 +52,10 @@ CF_EXPORT CFDataRef _CFCachedURLResponseGetMemMappedData(CFCachedURLResponseRef)
 // Runs `block` on `queue`, once, when the response's data comes to be kept in
 // a file (at once if it already is). A later call replaces the block; a NULL
 // block cancels it.
+#if __BLOCKS__
 typedef void (^CFCachedURLResponseCallBackBlock)(CFCachedURLResponseRef);
 CF_EXPORT void _CFCachedURLResponseSetBecameFileBackedCallBackBlock(CFCachedURLResponseRef, CFCachedURLResponseCallBackBlock block, dispatch_queue_t queue);
+#endif /* __BLOCKS__ */
 #endif
 
 CF_EXTERN_C_END

@@ -112,7 +112,7 @@ static CFStringRef copyParent(CFStringRef name) {
 }
 
 Boolean _CFHostIsDomainTopLevel(CFStringRef domain) {
-    static dispatch_once_t once;
+    static __CFOnceToken once;
     dispatch_once_f(&once, NULL, loadRules);
 
     if (domain == NULL || CFStringGetLength(domain) == 0) {

@@ -223,10 +223,10 @@ static void startTransport(void)
 
 const _NSURLSessionCurlAPI *_NSURLSessionCurlGetAPI(NSString **errorDescription)
 {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once;
+    CF_ONCE_BEGIN(once)
         startTransport();
-    });
+    CF_ONCE_END(once);
     if (curlLoadError != nil)
     {
         *errorDescription = curlLoadError;

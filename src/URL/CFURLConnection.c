@@ -1274,6 +1274,7 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
     return (0 < timeout) ? success : false;
 }
 
+#if __BLOCKS__
 void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^handler)(CFURLResponseRef, CFDataRef, CFErrorRef)) {
     CFURLRequestRef req = (CFURLRequestRef)CFRetain(request);
     // I have a feeling this is actually upside down; synchronous waits on the async instead of async calling sync
@@ -1298,6 +1299,7 @@ void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^hand
         CFRelease(req);
     });
 }
+#endif /* __BLOCKS__ */
 
 static int standardizePath(UniChar *base, int baseLength, const UniChar *redirect, int redirectLength)
 {

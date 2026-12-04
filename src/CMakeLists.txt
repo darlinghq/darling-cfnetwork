@@ -152,3 +152,31 @@ add_framework(CFNetwork
 add_dependencies(CFNetwork
 	Foundation
 )
+
+# The ppc slice (opt-in, see cmake/darling_ppc.cmake), as far as it goes: a library of the sources that existed on Mac OS X 10.5
+# (the CF level API, NSURLRequest/NSURLConnection/NSHTTP* and the stream, host and cookie code); NSURLSession and what is built on
+# libcurl are Mac OS X 10.9 and later. SystemConfiguration, Security (SSL), CommonCrypto and dns_sd are not in the ppc slice yet, so
+# their symbols stay undefined (ALLOW_UNDEFINED).
+if (DARLING_PPC)
+	set(cfnetwork_ppc_sources ${cfnetwork_sources})
+	list(FILTER cfnetwork_ppc_sources EXCLUDE REGEX "NSURLSession|NSCFURLSession|NSHSTSStorage|CFNetworkATS")
+	set(ppc_cf_mirror "${CMAKE_BINARY_DIR}/src/external/corefoundation/ppc-mirror")
+	darling_ppc_library(CFNetwork
+		SOURCES ${cfnetwork_ppc_sources}
+		DEFINITIONS -DOBJC_OLD_DISPATCH_PROTOTYPES=1 -DINCLUDE_OBJC -DDEPLOYMENT_TARGET_MACOSX=1 -D__CONSTANT_CFSTRINGS__=1 -D__CONSTANT_STRINGS__=1
+		INCLUDE_DIRECTORIES
+			${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/SharedCode ${CMAKE_CURRENT_SOURCE_DIR}/Proxies ${CMAKE_CURRENT_SOURCE_DIR}/HTTP
+			${CMAKE_CURRENT_SOURCE_DIR}/Headers ${CMAKE_CURRENT_SOURCE_DIR}/Utils ${CMAKE_CURRENT_SOURCE_DIR}/../include
+			${CMAKE_CURRENT_SOURCE_DIR}/../include/CFNetwork ${CMAKE_CURRENT_SOURCE_DIR}/../private_include ${CMAKE_CURRENT_SOURCE_DIR}/../private_include/CFNetwork
+			"${ppc_cf_mirror}/corefoundation" "${ppc_cf_mirror}/corefoundation/include" "${ppc_cf_mirror}/foundation-include" "${ppc_cf_mirror}/foundation-include/Foundation"
+			${CMAKE_SOURCE_DIR}/src/external/foundation/internal_include
+		COMPILE_OPTIONS
+			-fnext-runtime -fobjc-exceptions -fconstant-cfstrings
+			-include "${ppc_cf_mirror}/corefoundation/macros.h" -include "${ppc_cf_mirror}/corefoundation/CoreFoundation_Prefix.h"
+		OUTPUT_NAME CFNetwork
+		INSTALL_NAME /System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork
+		ALLOW_UNDEFINED)
+	add_dependencies(CFNetwork_ppc cf_ppc_mirror foundation_include_ppc_mirror)
+	# the ppc slice goes into the framework's fat file once the other slices have been joined
+	darling_ppc_merge(CFNetwork CFNetwork)
+endif ()

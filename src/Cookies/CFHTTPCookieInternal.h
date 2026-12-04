@@ -59,10 +59,12 @@ _CFHTTPCookieHidden Boolean _CFHTTPCookieHasSameProperties(CFHTTPCookieRef a, CF
 // (-_setCookiesChangedHandler:onQueue:, -_setCookiesRemovedHandler:onQueue: and
 // -_setSubscribedDomainsForCookieChanges:). A storage has one handler of each kind, whichever
 // storage object set it, and calls them only for the hosts subscribed to; see CFHTTPCookieStorage.c.
+#if __BLOCKS__
 typedef void (^_CFHTTPCookieStorageCookiesAddedHandler)(CFArrayRef cookies, CFStringRef host);
 typedef void (^_CFHTTPCookieStorageCookiesRemovedHandler)(CFArrayRef cookies, CFStringRef host, Boolean removeAll);
 _CFHTTPCookieHidden void _CFHTTPCookieStorageSetCookiesAddedHandler(CFHTTPCookieStorageRef storage, _CFHTTPCookieStorageCookiesAddedHandler handler, dispatch_queue_t queue);
 _CFHTTPCookieHidden void _CFHTTPCookieStorageSetCookiesRemovedHandler(CFHTTPCookieStorageRef storage, _CFHTTPCookieStorageCookiesRemovedHandler handler, dispatch_queue_t queue);
+#endif /* __BLOCKS__ */
 _CFHTTPCookieHidden void _CFHTTPCookieStorageSetSubscribedHosts(CFHTTPCookieStorageRef storage, CFSetRef hosts);
 
 // A new storage that is kept in memory only (a storage session's).
