@@ -240,8 +240,24 @@ CFURLCacheRef CFURLCacheCreate(CFAllocatorRef allocator, size_t memoryCapacity, 
         .equal = &cacheEntryEqual,
         .hash = &cacheEntryHash
     });
+    // a relative or empty path names a directory under the
+    // default cache location, never one under the working directory.
+    CFStringRef resolved = NULL;
+    if (path && !CFStringHasPrefix(path, CFSTR("/"))) {
+        const char* cacheDir = getenv("CACHEDIR");
+        if (cacheDir) {
+            resolved = CFStringGetLength(path) == 0
+                ? CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%s/NSURLCache"), cacheDir)
+                : CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%s/NSURLCache/%@"), cacheDir, path);
+        }
+        path = resolved;
+    }
+
     if (path) {
         cache->path = (CFStringRef)CFRetain(path);
+        if (resolved) {
+            CFRelease(resolved);
+        }
         if (!_CFFSCheckCreateDirectory(path)) {
             CFRelease(cache);
             return NULL;
@@ -463,7 +479,9 @@ Boolean _CFURLCacheAddCachedResponseForRequest(CFURLCacheRef cache,
         entry->cachedResponse = (CFCachedURLResponseRef)CFRetain(cachedResponse);
 
         CFCachedURLStoragePolicy policy = CFCachedURLResponseGetStoragePolicy(cachedResponse);
-        if (policy == CFURLCacheStorageAllowed) {
+        // a cache without a directory keeps its entries in memory; its
+        // file names would otherwise resolve against the working directory.
+        if (policy == CFURLCacheStorageAllowed && cache->path) {
             if (!createCacheEntryPaths(cache, entry)) {
                 break;
             }
@@ -1084,7 +1102,9 @@ static Boolean evictCacheEntriesToFitResponse(_CFURLCache* cache,
 }
 
 static void cacheLog(_CFURLCache* cache, CFStringRef format, ...) {
-    if (cache->disableLog != 0) {
+    // opt-in, as the messages name the cached URLs, which may carry
+    // credentials, and macOS prints nothing.
+    if (cache->disableLog != 0 || !getenv("CFURLCACHE_LOG")) {
         return;
     }
 

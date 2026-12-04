@@ -361,6 +361,48 @@ static void broadcastConnectionState(struct _CFURLConnection *connection, Boolea
     CFRunLoopWakeUp(managerLoop);
 }
 
+// The run loops own the source while it is scheduled, and the client may unschedule it from another thread
+// at any time; signal it only through a reference taken while it is still scheduled.
+static void signalConnectionSource(struct _CFURLConnection *connection) {
+    pthread_mutex_lock(&connection->modeLock);
+    CFRunLoopSourceRef source = connection->source ? (CFRunLoopSourceRef)CFRetain(connection->source) : NULL;
+    CFRunLoopRef runLoop = connection->runLoop ? (CFRunLoopRef)CFRetain(connection->runLoop) : NULL;
+    pthread_mutex_unlock(&connection->modeLock);
+
+    if (source) {
+        CFRunLoopSourceSignal(source);
+        CFRelease(source);
+    }
+    if (runLoop) {
+        CFRunLoopWakeUp(runLoop);
+        CFRelease(runLoop);
+    }
+}
+
+// Removes the source from RUNLOOPMODE, or from every mode when it is NULL; the source is forgotten once it is
+// in no mode, since the run loops held the only references to it. Called with modeLock held; returns a
+// reference to the source for the caller to release after unlocking, because the source retains the connection.
+static CFRunLoopSourceRef removeSourceLocked(struct _CFURLConnection *connection, CFRunLoopRef runLoop,
+                                             CFStringRef runLoopMode) {
+    if (connection->source == NULL)
+        return NULL;
+
+    CFRunLoopSourceRef source = (CFRunLoopSourceRef)CFRetain(connection->source);
+    if (runLoopMode == NULL) {
+        for (CFIndex idx = 0; idx < CFArrayGetCount(connection->modes); idx++)
+            CFRunLoopRemoveSource(runLoop, source, (CFStringRef)CFArrayGetValueAtIndex(connection->modes, idx));
+        CFArrayRemoveAllValues(connection->modes);
+    } else {
+        CFIndex idx = CFArrayGetFirstIndexOfValue(connection->modes, CFRangeMake(0, CFArrayGetCount(connection->modes)), runLoopMode);
+        if (idx != kCFNotFound)
+            CFArrayRemoveValueAtIndex(connection->modes, idx);
+        CFRunLoopRemoveSource(runLoop, source, runLoopMode);
+    }
+    if (CFArrayGetCount(connection->modes) == 0)
+        connection->source = NULL;
+    return source;
+}
+
 static void queueConnectionEvent(struct _CFURLConnection *connection,
                                  ConnectionEventType type, CFTypeRef payload) {
     assert(!connection->finished);
@@ -374,8 +416,7 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
     CFRelease(event);
     OSSpinLockUnlock(&connection->eventsLock);
 
-    CFRunLoopSourceSignal(connection->source);
-    CFRunLoopWakeUp(connection->runLoop);
+    signalConnectionSource(connection);
 
     switch (type) {
         case kConnectionEventGotResponse: {
@@ -895,17 +936,16 @@ static void connectionSourcePerform(struct _CFURLConnection *connection) {
 
 static void unscheduleFromRunLoops(struct _CFURLConnection *connection) {
     pthread_mutex_lock(&connection->modeLock);
-    for (CFIndex idx = 0; idx < CFArrayGetCount(connection->modes); idx++) {
-        CFStringRef runLoopMode = (CFStringRef)CFArrayGetValueAtIndex(connection->modes, idx);
-        CFRunLoopRemoveSource(connection->runLoop, connection->source, runLoopMode);
-    }
-    CFArrayRemoveAllValues(connection->modes);
+    CFRunLoopSourceRef source = removeSourceLocked(connection, connection->runLoop, NULL);
     pthread_mutex_unlock(&connection->modeLock);
+    if (source)
+        CFRelease(source);
 }
 
 void CFURLConnectionScheduleWithRunLoop(CFURLConnectionRef conn, CFRunLoopRef runLoop, CFStringRef runLoopMode) {
     struct _CFURLConnection *connection = (struct _CFURLConnection*)conn;
 
+    pthread_mutex_lock(&connection->modeLock);
     Boolean createdSource = false;
     if(connection->source == NULL) {
         CFRunLoopSourceContext context = {
@@ -916,20 +956,26 @@ void CFURLConnectionScheduleWithRunLoop(CFURLConnectionRef conn, CFRunLoopRef ru
             .release = &CFRelease
         };
         connection->source = CFRunLoopSourceCreate(NULL, 0, &context);
+        if (connection->runLoop != NULL)
+            CFRelease(connection->runLoop);
         connection->runLoop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
-        connection->modes = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+        if (connection->modes == NULL)
+            connection->modes = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
         createdSource = true;
     }
 
-    pthread_mutex_lock(&connection->modeLock);
     CFArrayAppendValue(connection->modes, runLoopMode);
-    pthread_mutex_unlock(&connection->modeLock);
-
     CFRunLoopAddSource(runLoop, connection->source, runLoopMode);
     if (createdSource)
     {
+        // Events queued while the connection was not scheduled are delivered through the new source.
+        OSSpinLockLock(&connection->eventsLock);
+        if (connection->events != NULL && CFArrayGetCount(connection->events) > 0)
+            CFRunLoopSourceSignal(connection->source);
+        OSSpinLockUnlock(&connection->eventsLock);
         CFRelease(connection->source);
     }
+    pthread_mutex_unlock(&connection->modeLock);
     CFRunLoopWakeUp(runLoop);
 }
 
@@ -937,13 +983,10 @@ void CFURLConnectionUnscheduleFromRunLoop(CFURLConnectionRef conn, CFRunLoopRef 
     struct _CFURLConnection *connection = (struct _CFURLConnection*)conn;
 
     pthread_mutex_lock(&connection->modeLock);
-    CFIndex idx = CFArrayGetFirstIndexOfValue(connection->modes, CFRangeMake(0, CFArrayGetCount(connection->modes)), runLoopMode);
-    if (idx != kCFNotFound) {
-        CFArrayRemoveValueAtIndex(connection->modes, idx);
-    }
+    CFRunLoopSourceRef source = removeSourceLocked(connection, runLoop, runLoopMode);
     pthread_mutex_unlock(&connection->modeLock);
-
-    CFRunLoopRemoveSource(runLoop, connection->source, runLoopMode);
+    if (source)
+        CFRelease(source);
 }
 
 static void enqueueConnection(CFURLConnectionRef connection) {
