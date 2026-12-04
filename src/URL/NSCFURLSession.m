@@ -306,18 +306,35 @@ static void deliverMetrics(__NSCFURLSession *session, NSURLSessionTask *task, NS
     return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:nil];
 }
 
-- (void)getTasksWithCompletionHandler:(void (^)(NSArray *dataTasks, NSArray *uploadTasks, NSArray *downloadTasks))completionHandler
+// The tasks of the session that have not completed.
+- (NSArray *)_unfinishedTasks
 {
-    NSMutableArray *dataTasks = [NSMutableArray array];
+    NSMutableArray *unfinished = [NSMutableArray array];
     [_lock lock];
     for (NSURLSessionTask *task in _tasks)
     {
         if ([task state] != NSURLSessionTaskStateCompleted)
-            [dataTasks addObject:task];
+            [unfinished addObject:task];
     }
     [_lock unlock];
+    return unfinished;
+}
+
+- (void)getTasksWithCompletionHandler:(void (^)(NSArray *dataTasks, NSArray *uploadTasks, NSArray *downloadTasks))completionHandler
+{
+    NSArray *dataTasks = [self _unfinishedTasks];
     [self _addDelegateBlock:^{
         completionHandler(dataTasks, [NSArray array], [NSArray array]);
+    }];
+}
+
+// Documented (macOS 10.11): the handler gets every task of the session. As on macOS (observed on 26.7.3), it runs on the
+// delegate queue.
+- (void)getAllTasksWithCompletionHandler:(void (^)(NSArray *tasks))completionHandler
+{
+    NSArray *tasks = [self _unfinishedTasks];
+    [self _addDelegateBlock:^{
+        completionHandler(tasks);
     }];
 }
 
