@@ -35,7 +35,11 @@
 // not matched to its rule.
 
 #include <CoreFoundation/CoreFoundation.h>
+#ifdef DARLING_NO_LIBDISPATCH
+#include <pthread.h>
+#else
 #include <dispatch/dispatch.h>
+#endif
 #include <dlfcn.h>
 #include <libgen.h>
 #include <limits.h>
@@ -101,6 +105,12 @@ static void loadRules(void *unused) {
     fclose(list);
 }
 
+#ifdef DARLING_NO_LIBDISPATCH
+static void loadRulesOnce(void) {
+    loadRules(NULL);
+}
+#endif
+
 // The name after its first label, or NULL for a single label.
 static CFStringRef copyParent(CFStringRef name) {
     CFRange dot = CFStringFind(name, CFSTR("."), 0);
@@ -112,8 +122,14 @@ static CFStringRef copyParent(CFStringRef name) {
 }
 
 Boolean _CFHostIsDomainTopLevel(CFStringRef domain) {
+#ifdef DARLING_NO_LIBDISPATCH
+    // no libdispatch on this slice
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, loadRulesOnce);
+#else
     static __CFOnceToken once;
     dispatch_once_f(&once, NULL, loadRules);
+#endif
 
     if (domain == NULL || CFStringGetLength(domain) == 0) {
         return false;
