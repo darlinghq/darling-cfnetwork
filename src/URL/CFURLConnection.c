@@ -6,9 +6,6 @@
 //
 
 #include "CFURLConnection.h"
-#include "CFURLStorageSessionInternal.h"
-#include "CFURLResponseInternal.h"
-#include <CFNetwork/CFSocketStream.h>
 #include <CFNetwork/CFHTTPMessage.h>
 #include <CFNetwork/CFHTTPStream.h>
 #include <CFNetwork/CFProxySupport.h>
@@ -24,11 +21,14 @@
 #include "CFRuntime.h"
 #include <zlib.h>
 #include <pthread.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "CFHTTPCookieStorage.h"
-
-// A connection property: a CFBoolean, whether the loader may sniff the MIME
-// type of the content. Darling's own string; the loader does not sniff.
-const CFStringRef _kCFURLConnectionPropertyShouldSniff = CFSTR("_kCFURLConnectionPropertyShouldSniff");
 #include "CFRuntimeUtils.h"
 
 #ifndef NDEBUG
@@ -323,24 +323,129 @@ static Boolean noopCredentialStorage(const void *info) {
     return true;
 }
 
+static void connectionGotResponse(struct _CFURLConnection *connection, CFURLResponseRef response);
+static void connectionGotData(struct _CFURLConnection *connection, CFDataRef data);
+static void connectionFinished(struct _CFURLConnection *connection);
+static void connectionFailed(struct _CFURLConnection *connection, CFErrorRef error);
+
+static Boolean requestIsFileURL(CFURLRequestRef request) {
+    CFURLRef url = request ? CFURLRequestGetURL(request) : NULL;
+    if (url == NULL) {
+        return false;
+    }
+    CFStringRef scheme = CFURLCopyScheme(url);
+    Boolean result = scheme != NULL && CFStringCompare(scheme, CFSTR("file"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    if (scheme != NULL) {
+        CFRelease(scheme);
+    }
+    return result;
+}
+
+static CFStringRef copyMIMETypeForPathExtension(CFStringRef ext) {
+    static const struct { const char *ext; const char *mime; } types[] = {
+        { "txt", "text/plain" }, { "html", "text/html" }, { "htm", "text/html" },
+        { "css", "text/css" }, { "xml", "text/xml" }, { "js", "application/javascript" },
+        { "json", "application/json" }, { "plist", "application/x-plist" },
+        { "png", "image/png" }, { "jpg", "image/jpeg" }, { "jpeg", "image/jpeg" },
+        { "gif", "image/gif" }, { "tiff", "image/tiff" }, { "tif", "image/tiff" },
+        { "pdf", "application/pdf" }, { "zip", "application/zip" },
+        { "gz", "application/x-gzip" }, { "svg", "image/svg+xml" },
+    };
+    if (ext != NULL) {
+        char buffer[16];
+        if (CFStringGetCString(ext, buffer, sizeof(buffer), kCFStringEncodingUTF8)) {
+            for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+                if (strcasecmp(buffer, types[i].ext) == 0) {
+                    return CFStringCreateWithCString(kCFAllocatorDefault, types[i].mime, kCFStringEncodingUTF8);
+                }
+            }
+        }
+    }
+    return CFStringCreateWithCString(kCFAllocatorDefault, "application/octet-stream", kCFStringEncodingUTF8);
+}
+
+static void failFileConnection(struct _CFURLConnection *connection, CFIndex code) {
+    CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, code, NULL);
+    connectionFailed(connection, error);
+    CFRelease(error);
+}
+
+// file: URLs never touch the HTTP stack: read the file from disk and report it the way
+// Apple's file protocol does (response with MIME type and expected length, then the data).
+static void openFileConnection(struct _CFURLConnection *connection) {
+    connection->streamValid = true;
+    connection->valid = true;
+    connection->lastScheduleTime = CFAbsoluteTimeGetCurrent();
+
+    CFURLRef url = CFURLRequestGetURL(connection->request);
+    char path[PATH_MAX];
+    if (!CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof(path))) {
+        failFileConnection(connection, kCFURLErrorBadURL);
+        return;
+    }
+
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0 && fstat(fd, &st) != 0) {
+        close(fd);
+        fd = -1;
+        errno = ENOENT;
+    }
+    if (fd < 0) {
+        failFileConnection(connection, (errno == EACCES || errno == EPERM) ? kCFURLErrorNoPermissionsToReadFile : kCFURLErrorFileDoesNotExist);
+        return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        failFileConnection(connection, kCFURLErrorFileIsDirectory);
+        return;
+    }
+
+    CFStringRef ext = CFURLCopyPathExtension(url);
+    CFStringRef mime = copyMIMETypeForPathExtension(ext);
+    if (ext != NULL) {
+        CFRelease(ext);
+    }
+    CFURLResponseRef response = CFURLResponseCreate(kCFAllocatorDefault, url, mime, (int64_t)st.st_size, NULL);
+    CFRelease(mime);
+    connectionGotResponse(connection, response);
+    CFRelease(response);
+
+    CFMutableDataRef contents = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    UInt8 buffer[16384];
+    ssize_t n;
+    while ((n = read(fd, buffer, sizeof(buffer))) > 0) {
+        CFDataAppendBytes(contents, buffer, n);
+    }
+    close(fd);
+    if (n < 0) {
+        CFRelease(contents);
+        failFileConnection(connection, kCFURLErrorNoPermissionsToReadFile);
+        return;
+    }
+    if (CFDataGetLength(contents) > 0) {
+        connectionGotData(connection, contents);
+    }
+    CFRelease(contents);
+    connectionFinished(connection);
+}
+
 static void openConnection(struct _CFURLConnection * connection) {
+    if (requestIsFileURL(connection->request)) {
+        openFileConnection(connection);
+        return;
+    }
     if (replayCached(connection)) {
         return;
     }
-    CFDictionaryRef cookiesHeaderFields = NULL;
-    if (CFURLRequestShouldHandleCookes(connection->request)) {
-        CFHTTPCookieStorageRef cookieStorage = __CFURLStorageSessionCopyCookieStorageOrDefault(__CFURLRequestGetStorageSession(connection->request));
-        cookiesHeaderFields = CFHTTPCookieStorageCopyRequestHeaderFieldsForURL(cookieStorage, CFURLRequestGetURL(connection->request));
-        CFRelease(cookieStorage);
-    }
+    CFDictionaryRef cookiesHeaderFields = CFHTTPCookieStorageCopyRequestHeaderFieldsForURL(CFHTTPCookieStorageGetDefault(), CFURLRequestGetURL(connection->request));
     if (cookiesHeaderFields != NULL) {
         CFMutableURLRequestRef alteredRequest = CFURLRequestCreateMutableCopy(kCFAllocatorDefault, connection->request);
         CFURLRequestAddValueForHTTPField(alteredRequest, CFSTR("Cookie"), CFDictionaryGetValue(cookiesHeaderFields, CFSTR("Cookie")));
         CFRelease(connection->request);
         connection->request = alteredRequest;
         CFHTTPMessageSetHeaderFieldValue(connection->message, CFSTR("Cookie"), CFDictionaryGetValue(cookiesHeaderFields, CFSTR("Cookie")));
-        CFRelease(cookiesHeaderFields);
-    }
+    };
 
     connection->streamValid = true;
     connection->valid = true;
@@ -361,48 +466,6 @@ static void broadcastConnectionState(struct _CFURLConnection *connection, Boolea
     CFRunLoopWakeUp(managerLoop);
 }
 
-// The run loops own the source while it is scheduled, and the client may unschedule it from another thread
-// at any time; signal it only through a reference taken while it is still scheduled.
-static void signalConnectionSource(struct _CFURLConnection *connection) {
-    pthread_mutex_lock(&connection->modeLock);
-    CFRunLoopSourceRef source = connection->source ? (CFRunLoopSourceRef)CFRetain(connection->source) : NULL;
-    CFRunLoopRef runLoop = connection->runLoop ? (CFRunLoopRef)CFRetain(connection->runLoop) : NULL;
-    pthread_mutex_unlock(&connection->modeLock);
-
-    if (source) {
-        CFRunLoopSourceSignal(source);
-        CFRelease(source);
-    }
-    if (runLoop) {
-        CFRunLoopWakeUp(runLoop);
-        CFRelease(runLoop);
-    }
-}
-
-// Removes the source from RUNLOOPMODE, or from every mode when it is NULL; the source is forgotten once it is
-// in no mode, since the run loops held the only references to it. Called with modeLock held; returns a
-// reference to the source for the caller to release after unlocking, because the source retains the connection.
-static CFRunLoopSourceRef removeSourceLocked(struct _CFURLConnection *connection, CFRunLoopRef runLoop,
-                                             CFStringRef runLoopMode) {
-    if (connection->source == NULL)
-        return NULL;
-
-    CFRunLoopSourceRef source = (CFRunLoopSourceRef)CFRetain(connection->source);
-    if (runLoopMode == NULL) {
-        for (CFIndex idx = 0; idx < CFArrayGetCount(connection->modes); idx++)
-            CFRunLoopRemoveSource(runLoop, source, (CFStringRef)CFArrayGetValueAtIndex(connection->modes, idx));
-        CFArrayRemoveAllValues(connection->modes);
-    } else {
-        CFIndex idx = CFArrayGetFirstIndexOfValue(connection->modes, CFRangeMake(0, CFArrayGetCount(connection->modes)), runLoopMode);
-        if (idx != kCFNotFound)
-            CFArrayRemoveValueAtIndex(connection->modes, idx);
-        CFRunLoopRemoveSource(runLoop, source, runLoopMode);
-    }
-    if (CFArrayGetCount(connection->modes) == 0)
-        connection->source = NULL;
-    return source;
-}
-
 static void queueConnectionEvent(struct _CFURLConnection *connection,
                                  ConnectionEventType type, CFTypeRef payload) {
     assert(!connection->finished);
@@ -416,7 +479,8 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
     CFRelease(event);
     OSSpinLockUnlock(&connection->eventsLock);
 
-    signalConnectionSource(connection);
+    CFRunLoopSourceSignal(connection->source);
+    CFRunLoopWakeUp(connection->runLoop);
 
     switch (type) {
         case kConnectionEventGotResponse: {
@@ -486,39 +550,30 @@ static void connectionDecodeData(struct _CFURLConnection *connection, CFDataRef 
     CFMutableDataRef outputData = CFDataCreateMutable(kCFAllocatorDefault, 0);
     CFDataIncreaseLength(outputData, length + halfLength);
 
-    /* Inflate with the connection's own stream: its internal state points back at the z_stream it was
-     * initialised in, so zlib refuses a copy, and a copy would lose the state needed for the next chunk. */
-    z_stream *zStream = connection->zStream;
-    zStream->next_in = (Bytef *)CFDataGetMutableBytePtr((CFMutableDataRef)data);
-    zStream->avail_in = (unsigned int)length;
-    zStream->total_out = 0;
-    for (;;) {
-        if (zStream->total_out >= CFDataGetLength(outputData)) {
-            /* At least one byte: a one-byte chunk has halfLength 0, and inflate() without output space fails. */
-            CFDataIncreaseLength(outputData, halfLength > 0 ? halfLength : 1);
+    z_stream zStream = *connection->zStream;
+    zStream.next_in = (Bytef *)CFDataGetMutableBytePtr((CFMutableDataRef)data);
+    zStream.avail_in = (unsigned int)length;
+    zStream.avail_out = 0;
+    zStream.total_out = 0;
+    while (zStream.avail_in != 0) {
+
+        if (zStream.total_out >= CFDataGetLength(outputData)) {
+            CFDataIncreaseLength(outputData, halfLength);
         }
 
-        zStream->next_out = (Bytef *)CFDataGetMutableBytePtr(outputData) + zStream->total_out;
-        zStream->avail_out = (unsigned int)(CFDataGetLength(outputData) - zStream->total_out);
+        zStream.next_out = (Bytef *)CFDataGetMutableBytePtr(outputData) + zStream.total_out;
+        zStream.avail_out = (unsigned int)(CFDataGetLength(outputData) - zStream.total_out);
 
-        status = inflate(zStream, Z_BLOCK);
-        if (status == Z_BUF_ERROR && zStream->avail_in == 0) {
-            /* Nothing was left to produce: the previous call filled the buffer exactly. */
-            status = Z_OK;
+        status = inflate(&zStream, Z_BLOCK);
+        if (status == Z_STREAM_END) {
             break;
-        }
-        if (status == Z_STREAM_END || status < 0) {
-            break;
-        }
-        /* Done once the chunk is consumed and the output buffer was not filled: otherwise inflate()
-         * may still hold decoded bytes (a long match) that need more output space. */
-        if (zStream->avail_in == 0 && zStream->avail_out != 0) {
+        } else if (status < 0) {
             break;
         }
     }
 
     if (status == Z_OK || status == Z_STREAM_END) {
-        CFDataSetLength(outputData, zStream->total_out);
+        CFDataSetLength(outputData, zStream.total_out);
         connectionGotData(connection, outputData);
     } else {
         CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorCannotDecodeRawData, nil);
@@ -558,21 +613,7 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
         if (message != NULL && CFHTTPMessageIsHeaderComplete(message)) {
             CFURLRef finalUrl = CFReadStreamCopyProperty(stream, kCFStreamPropertyHTTPFinalURL);
             CFURLResponseRef response = CFURLResponseCreateWithCFHTTPMessage(kCFAllocatorDefault, finalUrl, message);
-            // the server's trust, for an https load
-            CFTypeRef peerTrust = CFReadStreamCopyProperty(stream, kCFStreamPropertySSLPeerTrust);
-            if (peerTrust != NULL) {
-                __CFURLResponseSetSSLPeerTrust(response, peerTrust);
-                CFRelease(peerTrust);
-            }
-            if (CFURLRequestShouldHandleCookes(connection->request)) {
-                CFURLRef mainDocumentURL = CFURLRequestCopyMainDocumentURL(connection->request);
-                CFHTTPCookieStorageRef cookieStorage = __CFURLStorageSessionCopyCookieStorageOrDefault(__CFURLRequestGetStorageSession(connection->request));
-                CFHTTPCookieStorageSetCookiesWithResponseHeaderFieldsForMainDocument(cookieStorage, CFURLResponseGetHeaderFields(response), finalUrl, mainDocumentURL);
-                CFRelease(cookieStorage);
-                if (mainDocumentURL != NULL) {
-                    CFRelease(mainDocumentURL);
-                }
-            }
+            CFHTTPCookieStorageSetCookiesWithResponseHeaderFields(CFHTTPCookieStorageGetDefault(), CFURLResponseGetHeaderFields(response), finalUrl);
 
             UInt32 statusCode = CFHTTPMessageGetResponseStatusCode(message);
 
@@ -737,13 +778,10 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
             }
 
             if (length) {
-                /* Only gzip and deflate bodies are decoded. Any other Content-Encoding value is delivered
-                 * as received instead of failing the load with kCFURLErrorCannotDecodeRawData. */
-                if (connection->contentEncoding == kContentEncodingGZIP ||
-                    connection->contentEncoding == kContentEncodingDeflate) {
-                    connectionDecodeData(connection, data);
-                } else {
+                if (connection->contentEncoding == kContentEncodingNone) {
                     connectionGotData(connection, data);
+                } else {
+                    connectionDecodeData(connection, data);
                 }
             }
 
@@ -825,31 +863,36 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     if (connection->createdTime <= 0) {
         connection->createdTime = CFURLREQUEST_MIN_TIMEOUT;
     }
-    connection->message = CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, request);
-    if (connection->message) {
-        connection->stream = CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, connection->message);
-    }
-    else {
-        connection->stream = NULL;
-    }
+    connection->message = NULL;
+    connection->stream = NULL;
+    if (!requestIsFileURL(request)) {
+        connection->message = CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, request);
+        if (connection->message) {
+            connection->stream = CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, connection->message);
+        }
+        else {
+            connection->stream = NULL;
+        }
 
-    if (connection->message) {
-        CFRelease(connection->message);
+        if (connection->message) {
+            CFRelease(connection->message);
+        }
+        CFOptionFlags flags = kCFStreamEventOpenCompleted |
+        kCFStreamEventHasBytesAvailable |
+        kCFStreamEventErrorOccurred |
+        kCFStreamEventEndEncountered;
+
+        setProxy(connection->stream);
+
+        CFStreamClientContext clientContext = {
+            .version = 0,
+            .info = (void *)connection,
+            .retain = (void *(*)(void *))&noopRetain,
+            .release = (void (*)(void *))&noopRelease
+        };
+        CFReadStreamSetClient(connection->stream, flags, readStreamEvent, &clientContext);
+
     }
-    CFOptionFlags flags = kCFStreamEventOpenCompleted |
-    kCFStreamEventHasBytesAvailable |
-    kCFStreamEventErrorOccurred |
-    kCFStreamEventEndEncountered;
-
-    setProxy(connection->stream);
-
-    CFStreamClientContext clientContext = {
-        .version = 0,
-        .info = (void *)connection,
-        .retain = (void *(*)(void *))&noopRetain,
-        .release = (void (*)(void *))&noopRelease
-    };
-    CFReadStreamSetClient(connection->stream, flags, readStreamEvent, &clientContext);
 
     connection->zStream = malloc(sizeof(z_stream));
     connection->zStream->zalloc = Z_NULL;
@@ -936,16 +979,17 @@ static void connectionSourcePerform(struct _CFURLConnection *connection) {
 
 static void unscheduleFromRunLoops(struct _CFURLConnection *connection) {
     pthread_mutex_lock(&connection->modeLock);
-    CFRunLoopSourceRef source = removeSourceLocked(connection, connection->runLoop, NULL);
+    for (CFIndex idx = 0; idx < CFArrayGetCount(connection->modes); idx++) {
+        CFStringRef runLoopMode = (CFStringRef)CFArrayGetValueAtIndex(connection->modes, idx);
+        CFRunLoopRemoveSource(connection->runLoop, connection->source, runLoopMode);
+    }
+    CFArrayRemoveAllValues(connection->modes);
     pthread_mutex_unlock(&connection->modeLock);
-    if (source)
-        CFRelease(source);
 }
 
 void CFURLConnectionScheduleWithRunLoop(CFURLConnectionRef conn, CFRunLoopRef runLoop, CFStringRef runLoopMode) {
     struct _CFURLConnection *connection = (struct _CFURLConnection*)conn;
 
-    pthread_mutex_lock(&connection->modeLock);
     Boolean createdSource = false;
     if(connection->source == NULL) {
         CFRunLoopSourceContext context = {
@@ -956,26 +1000,20 @@ void CFURLConnectionScheduleWithRunLoop(CFURLConnectionRef conn, CFRunLoopRef ru
             .release = &CFRelease
         };
         connection->source = CFRunLoopSourceCreate(NULL, 0, &context);
-        if (connection->runLoop != NULL)
-            CFRelease(connection->runLoop);
         connection->runLoop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
-        if (connection->modes == NULL)
-            connection->modes = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+        connection->modes = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
         createdSource = true;
     }
 
+    pthread_mutex_lock(&connection->modeLock);
     CFArrayAppendValue(connection->modes, runLoopMode);
+    pthread_mutex_unlock(&connection->modeLock);
+
     CFRunLoopAddSource(runLoop, connection->source, runLoopMode);
     if (createdSource)
     {
-        // Events queued while the connection was not scheduled are delivered through the new source.
-        OSSpinLockLock(&connection->eventsLock);
-        if (connection->events != NULL && CFArrayGetCount(connection->events) > 0)
-            CFRunLoopSourceSignal(connection->source);
-        OSSpinLockUnlock(&connection->eventsLock);
         CFRelease(connection->source);
     }
-    pthread_mutex_unlock(&connection->modeLock);
     CFRunLoopWakeUp(runLoop);
 }
 
@@ -983,10 +1021,13 @@ void CFURLConnectionUnscheduleFromRunLoop(CFURLConnectionRef conn, CFRunLoopRef 
     struct _CFURLConnection *connection = (struct _CFURLConnection*)conn;
 
     pthread_mutex_lock(&connection->modeLock);
-    CFRunLoopSourceRef source = removeSourceLocked(connection, runLoop, runLoopMode);
+    CFIndex idx = CFArrayGetFirstIndexOfValue(connection->modes, CFRangeMake(0, CFArrayGetCount(connection->modes)), runLoopMode);
+    if (idx != kCFNotFound) {
+        CFArrayRemoveValueAtIndex(connection->modes, idx);
+    }
     pthread_mutex_unlock(&connection->modeLock);
-    if (source)
-        CFRelease(source);
+
+    CFRunLoopRemoveSource(runLoop, connection->source, runLoopMode);
 }
 
 static void enqueueConnection(CFURLConnectionRef connection) {
@@ -1067,8 +1108,10 @@ static void updateQueue(void *ctx) {
     for (int i = 0; i < NUM_QUEUES; i++) {
         struct _CFURLConnection *connection = (struct _CFURLConnection *)activeConnections[i];
         if (connection != NULL && !connection->streamValid) {
-            CFReadStreamClose(connection->stream);
-            CFReadStreamUnscheduleFromRunLoop(connection->stream, runLoop, kCFRunLoopCommonModes);
+            if (connection->stream) {
+                CFReadStreamClose(connection->stream);
+                CFReadStreamUnscheduleFromRunLoop(connection->stream, runLoop, kCFRunLoopCommonModes);
+            }
             if (connection->replacementStream) {
                 CFRelease(connection->stream);
                 connection->stream = connection->replacementStream;
@@ -1268,13 +1311,21 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
 
     if (data) {
         *data = buffer;
+    } else {
+        CFRelease(buffer);
     }
     Boolean success = CFURLConnectionGetResponse(connection, response, error);
+    if (timeout <= 0) {
+        if (success && error != NULL) {
+            *error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain,
+                                   kCFURLErrorTimedOut, NULL);
+        }
+        success = false;
+    }
     CFRelease(connection);
-    return (0 < timeout) ? success : false;
+    return success;
 }
 
-#if __BLOCKS__
 void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^handler)(CFURLResponseRef, CFDataRef, CFErrorRef)) {
     CFURLRequestRef req = (CFURLRequestRef)CFRetain(request);
     // I have a feeling this is actually upside down; synchronous waits on the async instead of async calling sync
@@ -1299,7 +1350,6 @@ void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^hand
         CFRelease(req);
     });
 }
-#endif /* __BLOCKS__ */
 
 static int standardizePath(UniChar *base, int baseLength, const UniChar *redirect, int redirectLength)
 {
@@ -1426,8 +1476,8 @@ static void cacheData(struct _CFURLConnection *connection, CFDataRef data) {
 
     size_t maxCachedDataSize = 0;
     {
-        CFURLCacheRef cache = __CFURLStorageSessionCopyCacheOrShared(__CFURLRequestGetStorageSession(connection->request));
-        if (cache) {
+        CFURLCacheRef cache = NULL;
+        if (CFURLCacheGetShared(&cache)) {
             // In documentation for 'connection:willCacheResponse:' Apple specifies
             // that cache entry must not be larger than 5% of the disk cache size.
             maxCachedDataSize = CFURLCacheDiskCapacity(cache) / 20;
@@ -1497,8 +1547,8 @@ static void finishCaching(struct _CFURLConnection *connection) {
         connection->handler.cache(connection->handler.info, originalCachedResponse):
         originalCachedResponse;
     if (cachedResponse) {
-        CFURLCacheRef cache = __CFURLStorageSessionCopyCacheOrShared(__CFURLRequestGetStorageSession(connection->request));
-        if (cache) {
+        CFURLCacheRef cache = NULL;
+        if (CFURLCacheGetShared(&cache)) {
             CFURLCacheAddCachedResponseForRequest(cache, cachedResponse, connection->request);
             CFRelease(cache);
         }
@@ -1512,8 +1562,8 @@ static Boolean replayCached(struct _CFURLConnection *connection) {
     CFCachedURLResponseRef cachedResponse = NULL;
     CFDataRef data = NULL;
     do {
-        CFURLCacheRef cache = __CFURLStorageSessionCopyCacheOrShared(__CFURLRequestGetStorageSession(connection->request));
-        if (cache) {
+        CFURLCacheRef cache = NULL;
+        if (CFURLCacheGetShared(&cache)) {
             cachedResponse = CFURLCacheCopyResponseForRequest(cache, connection->request);
             CFRelease(cache);
         }
@@ -1571,7 +1621,7 @@ static Boolean replayCached(struct _CFURLConnection *connection) {
 
 static ContentEncoding parseContentEncoding(CFURLResponseRef response) {
     CFDictionaryRef headerFields = CFURLResponseGetHeaderFields(response);
-    CFStringRef value = (CFStringRef)CFDictionaryGetValue(headerFields, CFSTR("Content-Encoding"));
+    CFStringRef value = headerFields ? (CFStringRef)CFDictionaryGetValue(headerFields, CFSTR("Content-Encoding")) : NULL;
 
     if (!value) {
         return kContentEncodingNone;

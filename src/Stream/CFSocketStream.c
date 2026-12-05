@@ -41,12 +41,9 @@
 // For _CFNetworkUserAgentString()
 #include "CFHTTPInternal.h" 
 
-#include <limits.h>
-#include <unistd.h>
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <netdb.h>
 #include <sys/ioctl.h>
 #include <sys/fcntl.h>
@@ -71,8 +68,6 @@
 const int kCFStreamErrorDomainSOCKS = 5;	/* On Mach this lives in CF for historical reasons, even though it is declared in CFNetwork */
 #endif
 
-const int kCFStreamErrorDomainWinSock = 12;
-
 
 #if 0
 #pragma mark *Constant Strings
@@ -87,17 +82,9 @@ CONST_STRING_DECL(kCFStreamPropertyShouldCloseNativeSocket, "kCFStreamPropertySh
 CONST_STRING_DECL(_kCFStreamPropertySocketPeerName, "_kCFStreamPropertySocketPeerName")
 
 CONST_STRING_DECL(kCFStreamPropertySSLPeerCertificates, "kCFStreamPropertySSLPeerCertificates")
-CONST_STRING_DECL(kCFStreamPropertySSLPeerTrust, "kCFStreamPropertySSLPeerTrust")
 CONST_STRING_DECL(_kCFStreamPropertySSLClientCertificates, "_kCFStreamPropertySSLClientCertificates")
 CONST_STRING_DECL(_kCFStreamPropertySSLClientCertificateState, "_kCFStreamPropertySSLClientCertificateState")
 CONST_STRING_DECL(kCFStreamPropertySSLSettings, "kCFStreamPropertySSLSettings")
-/* The kind of traffic a stream carries; Darling does not prioritise any. */
-CONST_STRING_DECL(kCFStreamNetworkServiceType, "kCFStreamNetworkServiceType")
-CONST_STRING_DECL(kCFStreamNetworkServiceTypeVoIP, "kCFStreamNetworkServiceTypeVoIP")
-CONST_STRING_DECL(kCFStreamNetworkServiceTypeVideo, "kCFStreamNetworkServiceTypeVideo")
-CONST_STRING_DECL(kCFStreamNetworkServiceTypeBackground, "kCFStreamNetworkServiceTypeBackground")
-CONST_STRING_DECL(kCFStreamNetworkServiceTypeVoice, "kCFStreamNetworkServiceTypeVoice")
-CONST_STRING_DECL(kCFStreamNetworkServiceTypeCallSignaling, "kCFStreamNetworkServiceTypeCallSignaling")
 CONST_STRING_DECL(kCFStreamSSLAllowsAnyRoot, "kCFStreamSSLAllowsAnyRoot")
 CONST_STRING_DECL(kCFStreamSSLAllowsExpiredCertificates, "kCFStreamSSLAllowsExpiredCertificates")
 CONST_STRING_DECL(kCFStreamSSLAllowsExpiredRoots, "kCFStreamSSLAllowsExpiredRoots")
@@ -107,9 +94,6 @@ CONST_STRING_DECL(kCFStreamSSLLevel, "kCFStreamSSLLevel")
 CONST_STRING_DECL(kCFStreamSSLPeerName, "kCFStreamSSLPeerName")
 CONST_STRING_DECL(kCFStreamSSLValidatesCertificateChain, "kCFStreamSSLValidatesCertificateChain")
 CONST_STRING_DECL(kCFStreamSocketSecurityLevelTLSv1SSLv3, "kCFStreamSocketSecurityLevelTLSv1SSLv3")
-// TLS 1.2 and no other version. The string is Darling's own; the value is
-// used by name only.
-CONST_STRING_DECL(kCFStreamSocketSecurityLevelTLSv1_2, "kCFStreamSocketSecurityLevelTLSv1_2")
 
 /*!
     @constant _kCFStreamPropertySSLAllowAnonymousCiphers
@@ -122,7 +106,6 @@ CONST_STRING_DECL(_kCFStreamPropertySSLAllowAnonymousCiphers, "_kCFStreamPropert
 CONST_STRING_DECL(kCFStreamPropertyUseAddressCache, "kCFStreamPropertyUseAddressCache")
 CONST_STRING_DECL(_kCFStreamSocketIChatWantsSubNet, "_kCFStreamSocketIChatWantsSubNet")
 CONST_STRING_DECL(_kCFStreamSocketCreatedCallBack, "_kCFStreamSocketCreatedCallBack")
-CONST_STRING_DECL(_kCFStreamSocketSetNoDelay, "_kCFStreamSocketSetNoDelay")
 CONST_STRING_DECL(kCFStreamPropertyProxyExceptionsList, "ExceptionsList")
 CONST_STRING_DECL(kCFStreamPropertyProxyLocalBypass, "ExcludeSimpleHostnames");
 
@@ -181,11 +164,6 @@ static CONST_STRING_DECL(_kCFStreamPropertyWriteCancel, "_kCFStreamPropertyWrite
 #if defined(__MACH__) || defined(APPORTABLE)
 extern const CFStringRef kCFStreamPropertyAutoErrorOnSystemChange;
 CONST_STRING_DECL(kCFStreamPropertySocketSSLContext, "kCFStreamPropertySocketSSLContext")
-// There is no documented string value; macOS 26.7.3 and 10.14.4 report the symbol name, as for the other stream property keys
-// (black-box observation of the exported constant). A copy of the property answers the SSLContextRef itself, whereas
-// kCFStreamPropertySocketSSLContext answers a CFData wrapping the pointer (see _SocketStreamCopyProperty; the stream keeps
-// only the wrapper). Test: tests/cfsocketstream-ssl-context-key.c
-CONST_STRING_DECL(kCFStreamPropertySSLContext, "kCFStreamPropertySSLContext")
 CONST_STRING_DECL(_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate, "_kCFStreamPropertySocketSecurityAuthenticatesServerCertificate")
 #else
 /* On Mach these live in CF for historical reasons, even though they are declared in CFNetwork */
@@ -1275,22 +1253,6 @@ _SocketStreamClose(CFTypeRef stream, _CFSocketStreamContext* ctxt) {
 }
 
 
-/*
-** _kCFStreamSocketSetNoDelay asks for TCP_NODELAY on the socket. The streams
-** keep it as a flag, which is on only for kCFBooleanTrue, and turn the option
-** on whenever there is a socket while the flag is on: when the socket is made
-** or given at open, or at once when the flag is set on open streams.
-*/
-static void
-_SocketStreamApplyNoDelay_NoLock(_CFSocketStreamContext* ctxt) {
-
-	if (ctxt->_socket && (CFDictionaryGetValue(ctxt->_properties, _kCFStreamSocketSetNoDelay) == kCFBooleanTrue)) {
-		int yes = 1;
-		setsockopt(CFSocketGetNative(ctxt->_socket), IPPROTO_TCP, TCP_NODELAY, (void*)&yes, sizeof(yes));
-	}
-}
-
-
 /* static */ CFTypeRef
 _SocketStreamCopyProperty(CFTypeRef stream, CFStringRef propertyName, _CFSocketStreamContext* ctxt) {
 	
@@ -1343,10 +1305,6 @@ _SocketStreamCopyProperty(CFTypeRef stream, CFStringRef propertyName, _CFSocketS
 			/* Create the return value */
 			result = CFDataCreate(CFGetAllocator(stream), (const void*)(&s), sizeof(s));
 		}
-
-		/* The no-delay flag is off until it is set. */
-		else if (CFEqual(_kCFStreamSocketSetNoDelay, propertyName))
-			result = CFRetain(kCFBooleanFalse);
 		
 		/* Support for legacy ordering.  Response was available right away. */
 		else if (CFEqual(kCFStreamPropertyCONNECTResponse, propertyName)) {
@@ -1363,29 +1321,6 @@ _SocketStreamCopyProperty(CFTypeRef stream, CFStringRef propertyName, _CFSocketS
 					CFRelease(result);
 					result = NULL;
 				}
-			}
-		}
-
-		else if (CFEqual(kCFStreamPropertySSLPeerTrust, propertyName)) {
-
-			CFDataRef wrapper = (CFDataRef)CFDictionaryGetValue(ctxt->_properties, kCFStreamPropertySocketSSLContext);
-			if (wrapper) {
-				SecTrustRef trust = NULL;
-				if (SSLCopyPeerTrust(*((SSLContextRef*)CFDataGetBytePtr(wrapper)), &trust) == noErr)
-					result = trust;
-				else if (trust)
-					CFRelease(trust);
-			}
-		}
-
-		/* The context itself, where the socket-context key answers the CFData that wraps it. */
-		else if (CFEqual(kCFStreamPropertySSLContext, propertyName)) {
-
-			CFDataRef wrapper = (CFDataRef)CFDictionaryGetValue(ctxt->_properties, kCFStreamPropertySocketSSLContext);
-			if (wrapper && CFDataGetLength(wrapper) == sizeof(SSLContextRef)) {
-				SSLContextRef context = *((SSLContextRef*)CFDataGetBytePtr(wrapper));
-				if (context)
-					result = CFRetain(context);
 			}
 		}
 
@@ -1515,25 +1450,6 @@ _SocketStreamSetProperty(CFTypeRef stream, CFStringRef propertyName, CFTypeRef p
 		
         result = TRUE;
     }
-
-	else if (CFEqual(propertyName, _kCFStreamSocketSetNoDelay)) {
-
-		if (propertyValue == kCFBooleanTrue)
-			CFDictionarySetValue(ctxt->_properties, propertyName, kCFBooleanTrue);
-		else
-			CFDictionaryRemoveValue(ctxt->_properties, propertyName);
-
-		/*
-		** QUIRK: turning the flag off does not turn TCP_NODELAY off on a
-		** socket it was already turned on for; only the value copied back
-		** changes. Evidence: black-box observation on macOS 26.7.3 and
-		** Mac OS X 10.14.4 (tier 2). Test: "quirk: turning the flag off
-		** leaves the option on" in tests/cfsocketstream-no-delay.c.
-		*/
-		_SocketStreamApplyNoDelay_NoLock(ctxt);
-
-		result = TRUE;
-	}
 
 	else if (CFEqual(propertyName, kCFStreamPropertyShouldCloseNativeSocket)) {
 		
@@ -3189,8 +3105,6 @@ _SocketStreamCreateSocket_NoLock(_CFSocketStreamContext* ctxt, CFDataRef address
             int ttl = 255;
             setsockopt(s, IPPROTO_IP, IP_TTL, (void*)&ttl, sizeof(ttl));
 		}
-
-		_SocketStreamApplyNoDelay_NoLock(ctxt);
 		
 #if !defined(__WIN32)
         /* Turn off SIGPIPE on the socket (SIGPIPE doesn't exist on WIN32) */
@@ -3233,20 +3147,12 @@ _SocketStreamConnect_NoLock(_CFSocketStreamContext* ctxt, CFDataRef address) {
 	Boolean result = FALSE;
 	CFArrayRef loops[3] = {ctxt->_readloops, ctxt->_writeloops, ctxt->_sharedloops};
 	
+	/* Now schedule the socket on all loops and modes */
+	for (i = 0; i < (sizeof(loops) / sizeof(loops[0])); i++)
+		_CFTypeScheduleOnMultipleRunLoops(ctxt->_socket, loops[i]);
+		
 	/* Start the connect */
 	if ((result = (CFSocketConnectToAddress(ctxt->_socket, address, -1.0) == kCFSocketSuccess))) {
-		
-		/*
-		 ** Schedule the socket only once connect() has started. Linux reports a
-		 ** TCP socket that has not started connecting as writable, so scheduling
-		 ** first gets a connect callback without an error before the connect has
-		 ** finished: a refused connection then looks open and fails on the first
-		 ** write, and the next address is never tried
-		 ** (tests/cfsocketstream-connect-errors.c). This is a property of the
-		 ** host kernel's sockets, not of an Apple API.
-		 */
-		for (i = 0; i < (sizeof(loops) / sizeof(loops[0])); i++)
-			_CFTypeScheduleOnMultipleRunLoops(ctxt->_socket, loops[i]);
 		
 		memset(&ctxt->_error, 0, sizeof(ctxt->_error));
 		
@@ -3476,8 +3382,6 @@ _SocketStreamAttemptNextConnection_NoLock(_CFSocketStreamContext* ctxt) {
 			
 			/* Place the socket in nonblocking mode. */
 			ioctl(s, FIONBIO, (void*)&yes);
-
-			_SocketStreamApplyNoDelay_NoLock(ctxt);
 			
 			/* Get the current socket flags and turn off the auto re-enable for reads and writes. */
 			flags = CFSocketGetSocketFlags(ctxt->_socket) &
@@ -6373,10 +6277,7 @@ _SocketStreamSecuritySetInfo_NoLock(_CFSocketStreamContext* ctxt, CFDictionaryRe
 		
 		/* Figure out the correct security level to set and set it. */
         value = CFDictionaryGetValue(settings, kCFStreamSSLLevel);
-        /* Negotiated means the highest version both sides support. SSLSetProtocolVersion(kTLSProtocol1)
-         * sets the maximum to TLS 1.0, which current servers refuse, so offer TLS 1.0 up to TLS 1.2. */
-        if ((!value || CFEqual(value, kCFStreamSocketSecurityLevelNegotiatedSSL)) &&
-            (SSLSetProtocolVersionMin(security, kTLSProtocol1) || SSLSetProtocolVersionMax(security, kTLSProtocol12)))
+        if ((!value || CFEqual(value, kCFStreamSocketSecurityLevelNegotiatedSSL)) && SSLSetProtocolVersion(security, kTLSProtocol1))
             break;
 
         else if (value) {
@@ -6393,10 +6294,6 @@ _SocketStreamSecuritySetInfo_NoLock(_CFSocketStreamContext* ctxt, CFDictionaryRe
                 break;
     
             else if (CFEqual(value, kCFStreamSocketSecurityLevelTLSv1) && SSLSetProtocolVersion(security, kTLSProtocol1Only))
-                break;
-
-            else if (CFEqual(value, kCFStreamSocketSecurityLevelTLSv1_2) &&
-                    (SSLSetProtocolVersionMin(security, kTLSProtocol12) || SSLSetProtocolVersionMax(security, kTLSProtocol12)))
                 break;
     
             else if (CFEqual(value, kCFStreamSocketSecurityLevelTLSv1SSLv3) &&
@@ -7005,61 +6902,89 @@ _CFSocketStreamCreatePair(CFAllocatorRef alloc, CFStringRef host, UInt32 port, C
 	}
 }
 
-// A bound pair is a read stream and a write stream joined to each other: what is written to the write stream is
-// read from the read stream. Both are returned unopened. The two ends are the two halves of a connected local socket
-// pair, each wrapped by a socket stream that closes its socket together with the stream.
 CF_EXPORT void CFStreamCreateBoundPair(CFAllocatorRef alloc, CFReadStreamRef *readStream, CFWriteStreamRef *writeStream, CFIndex transferBufferSize)
 {
 	int sockets[2] = { -1, -1 };
 	CFReadStreamRef rStream = NULL;
 	CFWriteStreamRef wStream = NULL;
-
 	if (readStream) {
 		*readStream = NULL;
 	}
 	if (writeStream) {
-		*writeStream = NULL;
+		*readStream = NULL;
 	}
 
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) < 0) {
-		return;
-	}
+	do {
 
-	if (transferBufferSize > 0 && transferBufferSize <= INT_MAX) {
-		int size = (int)transferBufferSize;
-		setsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
-		setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
-	}
-
-	CFStreamCreatePairWithSocket(alloc, sockets[0], &rStream, NULL);
-	CFStreamCreatePairWithSocket(alloc, sockets[1], NULL, &wStream);
-
-	if (rStream == NULL || wStream == NULL) {
-		if (rStream) {
-			CFRelease(rStream);
+		if (pipe(sockets) < 0) {
+			break;
 		}
-		if (wStream) {
-			CFRelease(wStream);
+
+		if (setsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &transferBufferSize, sizeof(transferBufferSize)) < 0) {
+			break;
 		}
-		close(sockets[0]);
-		close(sockets[1]);
+		if (setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &transferBufferSize, sizeof(transferBufferSize)) < 0) {
+			break;
+		}
+
+		if (setsockopt(sockets[1], SOL_SOCKET, SO_RCVBUF, &transferBufferSize, sizeof(transferBufferSize)) < 0) {
+			break;
+		}
+		if (setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUF, &transferBufferSize, sizeof(transferBufferSize)) < 0) {
+			break;
+		}
+
+		_CFSocketStreamContext *ctxt = _SocketStreamCreateContext(alloc);
+
+		if (ctxt) {
+			CFDataRef wrapper = CFDataCreate(alloc, (const void*)(&sockets[0]), sizeof(int));
+			if (!wrapper) {
+				_SocketStreamDestroyContext_NoLock(alloc, ctxt);
+				break;
+			} else {
+				CFDictionaryAddValue(ctxt->_properties, kCFStreamPropertySocketNativeHandle, wrapper);
+				__CFBitSet(ctxt->_flags, kFlagBitCreatedNative);
+				CFRelease(wrapper);
+				
+				CFDictionaryAddValue(ctxt->_properties, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
+				rStream = CFReadStreamCreate(alloc, (const CFReadStreamCallBacks*)&kSocketReadStreamCallBacks, ctxt);
+				ctxt->_clientReadStream = rStream;
+
+				wStream = CFWriteStreamCreate(alloc, (const CFWriteStreamCallBacks*)&kSocketWriteStreamCallBacks, ctxt);
+				ctxt->_clientWriteStream = wStream;
+				
+				if (readStream && *readStream && writeStream && *writeStream) {
+					__CFBitSet(ctxt->_flags, kFlagBitShared);
+				}
+				
+				CFReadStreamScheduleWithRunLoop(rStream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+				CFWriteStreamScheduleWithRunLoop(wStream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+				CFReadStreamOpen(rStream);
+				CFWriteStreamOpen(wStream);
+			}
+		}
+		if (readStream) {
+			*readStream = rStream;
+		}
+		if (writeStream) {
+			*writeStream = wStream;
+		}
 		return;
-	}
-
-	// the streams own their sockets from here on
-	CFReadStreamSetProperty(rStream, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
-	CFWriteStreamSetProperty(wStream, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
-
-	if (readStream) {
-		*readStream = rStream;
-	} else {
-		CFRelease(rStream);
-	}
-	if (writeStream) {
-		*writeStream = wStream;
-	} else {
-		CFRelease(wStream);
-	}
+    } while (0);
+    if (sockets[0] == -1)
+    {
+    	close(sockets[0]);
+    }
+    if (sockets[1] == -1)
+    {
+    	close(sockets[1]);
+    }
+    if (rStream) {
+    	CFRelease(rStream);
+    }
+    if (wStream) {
+    	CFRelease(wStream);
+    }
 }
 
 #pragma clang diagnostic pop

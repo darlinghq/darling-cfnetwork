@@ -25,7 +25,7 @@
  
      Contains:   CoreFoundation Network socket streams header
  
-     Copyright:  ï¿½ 2001-2005 by Apple Computer, Inc., all rights reserved
+     Copyright:  © 2001-2005 by Apple Computer, Inc., all rights reserved
  
      Warning:    *** APPLE INTERNAL USE ONLY ***
                  This file may contain unreleased API's
@@ -97,19 +97,6 @@ extern "C" {
 extern const CFStringRef kCFStreamPropertySSLPeerCertificates        AVAILABLE_MAC_OS_X_VERSION_10_4_AND_LATER;
 
 /*
- *  kCFStreamPropertySSLPeerTrust
- *
- *  Discussion:
- *    Stream property key for copy operations: the SecTrustRef for the
- *    peer of a TLS stream, as SSLCopyPeerTrust gives it, once the
- *    handshake has been done. NULL before then.
- *
- *  Availability:
- *    Mac OS X:         in version 10.5 and later in CoreServices.framework
- */
-extern const CFStringRef kCFStreamPropertySSLPeerTrust               AVAILABLE_MAC_OS_X_VERSION_10_5_AND_LATER;
-
-/*
  *  kCFStreamPropertySSLSettings
  *  
  *  Discussion:
@@ -123,18 +110,6 @@ extern const CFStringRef kCFStreamPropertySSLPeerTrust               AVAILABLE_M
  *    Non-Carbon CFM:   not available
  */
 extern const CFStringRef kCFStreamPropertySSLSettings                AVAILABLE_MAC_OS_X_VERSION_10_4_AND_LATER;
-
-/*
- *  kCFStreamPropertySSLContext
- *
- *  Discussion:
- *    Stream property key for the TLS context of a stream. Once the stream has
- *    a context (a security level or SSL settings was set and the stream was
- *    opened), a copy of the property is the SSLContextRef, which the caller
- *    releases; before that it is NULL. Exported by CFNetwork on macOS, but
- *    not declared in its public headers.
- */
-extern const CFStringRef kCFStreamPropertySSLContext;
 
 /*
  *  kCFStreamSSLLevel
@@ -277,7 +252,6 @@ extern const CFStringRef kCFStreamSSLIsServer                        AVAILABLE_M
  *    Non-Carbon CFM:   not available
  */
 extern const int kCFStreamErrorDomainSOCKS;
-extern const int kCFStreamErrorDomainWinSock;
 
 
 extern const CFStringRef kCFStreamNetworkServiceType ;
@@ -285,7 +259,6 @@ extern const CFStringRef kCFStreamNetworkServiceTypeVoIP;
 extern const CFStringRef kCFStreamNetworkServiceTypeVideo;
 extern const CFStringRef kCFStreamNetworkServiceTypeBackground;
 extern const CFStringRef kCFStreamNetworkServiceTypeVoice;
-extern const CFStringRef kCFStreamNetworkServiceTypeCallSignaling;
 
 CF_INLINE
 SInt32 CFSocketStreamSOCKSGetErrorSubdomain(CFStreamError* error) {

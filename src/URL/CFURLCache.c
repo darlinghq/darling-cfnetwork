@@ -6,7 +6,6 @@
 //
 
 #include "CFURLCache.h"
-#include <stdlib.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <libkern/OSAtomic.h>
 #include "CFRuntime.h"
@@ -172,57 +171,6 @@ Boolean CFURLCacheGetShared(CFURLCacheRef* cache) {
     return *cache != NULL;
 }
 
-// The cache the process uses when it has not set one: kept in memory, and on
-// disk in $CACHEDIR/NSURLCache when CACHEDIR is set (as NSURLCache's default
-// cache always was).
-static CFURLCacheRef createDefaultCache(void) {
-    CFStringRef path = NULL;
-    const char* cacheDir = getenv("CACHEDIR");
-    if (cacheDir) {
-        path = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%s/NSURLCache"), cacheDir);
-    }
-    CFURLCacheRef cache = CFURLCacheCreate(kCFAllocatorDefault, kCFURLCacheDefaultMemoryCapacity,
-                                           kCFURLCacheDefaultDiskCapacity, path);
-    if (path) {
-        CFRelease(path);
-    }
-    return cache;
-}
-
-// The directory the cache keeps its responses in, or NULL for a cache kept in
-// memory only.
-CFStringRef _CFURLCacheCopyCacheDirectory(CFURLCacheRef cache) {
-    if (!cache || !cache->path) {
-        return NULL;
-    }
-    return CFStringCreateCopy(kCFAllocatorDefault, cache->path);
-}
-
-CFURLCacheRef CFURLCacheCopySharedURLCache(void) {
-    CFURLCacheRef cache = NULL;
-    if (CFURLCacheGetShared(&cache)) {
-        if (cache) {
-            return cache;
-        }
-    }
-
-    // Made without the lock held; a cache set meanwhile wins.
-    CFURLCacheRef created = createDefaultCache();
-    if (!created) {
-        return NULL;
-    }
-    OSSpinLockLock(&sharedCacheLock);
-    {
-        if (!sharedCache) {
-            sharedCache = (CFURLCacheRef)CFRetain(created);
-        }
-        cache = (CFURLCacheRef)CFRetain(sharedCache);
-    }
-    OSSpinLockUnlock(&sharedCacheLock);
-    CFRelease(created);
-    return cache;
-}
-
 CFURLCacheRef CFURLCacheCreate(CFAllocatorRef allocator, size_t memoryCapacity, size_t diskCapacity, CFStringRef path) {
     _CFURLCache* cache = (_CFURLCache*)_CFRuntimeCreateInstance(
         allocator,
@@ -240,24 +188,8 @@ CFURLCacheRef CFURLCacheCreate(CFAllocatorRef allocator, size_t memoryCapacity, 
         .equal = &cacheEntryEqual,
         .hash = &cacheEntryHash
     });
-    // a relative or empty path names a directory under the
-    // default cache location, never one under the working directory.
-    CFStringRef resolved = NULL;
-    if (path && !CFStringHasPrefix(path, CFSTR("/"))) {
-        const char* cacheDir = getenv("CACHEDIR");
-        if (cacheDir) {
-            resolved = CFStringGetLength(path) == 0
-                ? CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%s/NSURLCache"), cacheDir)
-                : CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%s/NSURLCache/%@"), cacheDir, path);
-        }
-        path = resolved;
-    }
-
     if (path) {
         cache->path = (CFStringRef)CFRetain(path);
-        if (resolved) {
-            CFRelease(resolved);
-        }
         if (!_CFFSCheckCreateDirectory(path)) {
             CFRelease(cache);
             return NULL;
@@ -276,7 +208,7 @@ CFURLCacheRef CFURLCacheCreate(CFAllocatorRef allocator, size_t memoryCapacity, 
 size_t CFURLCacheMemoryCapacity(CFURLCacheRef cache) {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        size_t result = ((size_t (*)(id, SEL))objc_msgSend)(nsCache, sel_registerName("_cf_memoryCapacity"));
+        size_t result = (size_t)objc_msgSend(nsCache, sel_registerName("_cf_memoryCapacity"));
         CFRelease(nsCache);
         return result;
     } else {
@@ -297,7 +229,7 @@ size_t _CFURLCacheMemoryCapacity(CFURLCacheRef cache) {
 void CFURLCacheSetMemoryCapacity(CFURLCacheRef cache, size_t capacity) {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        ((void (*)(id, SEL, size_t))objc_msgSend)(nsCache, sel_registerName("_cf_setMemoryCapacity:"), capacity);
+        objc_msgSend(nsCache, sel_registerName("_cf_setMemoryCapacity:"), capacity);
         CFRelease(nsCache);
     } else {
         _CFURLCacheSetMemoryCapacity(cache, capacity);
@@ -316,7 +248,7 @@ void _CFURLCacheSetMemoryCapacity(CFURLCacheRef cache, size_t capacity) {
 size_t CFURLCacheCurrentMemoryUsage(CFURLCacheRef cache) {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        size_t result = ((size_t (*)(id, SEL))objc_msgSend)(nsCache, sel_registerName("_cf_currentMemoryUsage"));
+        size_t result = (size_t)objc_msgSend(nsCache, sel_registerName("_cf_currentMemoryUsage"));
         CFRelease(nsCache);
         return result;
     } else {
@@ -337,7 +269,7 @@ size_t _CFURLCacheCurrentMemoryUsage(CFURLCacheRef cache) {
 size_t CFURLCacheDiskCapacity(CFURLCacheRef cache) {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        size_t result = ((size_t (*)(id, SEL))objc_msgSend)(nsCache, sel_registerName("_cf_diskCapacity"));
+        size_t result = (size_t)objc_msgSend(nsCache, sel_registerName("_cf_diskCapacity"));
         CFRelease(nsCache);
         return result;
     } else {
@@ -358,7 +290,7 @@ size_t _CFURLCacheDiskCapacity(CFURLCacheRef cache) {
 void CFURLCacheSetDiskCapacity(CFURLCacheRef cache, size_t capacity) {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        ((void (*)(id, SEL, size_t))objc_msgSend)(nsCache, sel_registerName("_cf_setDiskCapacity:"), capacity);
+        objc_msgSend(nsCache, sel_registerName("_cf_setDiskCapacity:"), capacity);
         CFRelease(nsCache);
     } else {
         _CFURLCacheSetDiskCapacity(cache, capacity);
@@ -377,7 +309,7 @@ void _CFURLCacheSetDiskCapacity(CFURLCacheRef cache, size_t capacity) {
 size_t CFURLCacheCurrentDiskUsage(CFURLCacheRef cache) {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        size_t result = ((size_t (*)(id, SEL))objc_msgSend)(nsCache, sel_registerName("_cf_currentDiskUsage"));
+        size_t result = (size_t)objc_msgSend(nsCache, sel_registerName("_cf_currentDiskUsage"));
         CFRelease(nsCache);
         return result;
     } else {
@@ -400,7 +332,7 @@ CFCachedURLResponseRef CFURLCacheCopyResponseForRequest(CFURLCacheRef cache,
 {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        CFCachedURLResponseRef result = ((CFCachedURLResponseRef (*)(id, SEL, CFURLRequestRef))objc_msgSend)(nsCache,
+        CFCachedURLResponseRef result = (CFCachedURLResponseRef)objc_msgSend(nsCache,
                                                         sel_registerName("_cf_cachedResponseForRequest:"),
                                                         request);
         if (result) {
@@ -441,7 +373,7 @@ Boolean CFURLCacheAddCachedResponseForRequest(CFURLCacheRef cache,
 {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        Boolean result = ((Boolean (*)(id, SEL, CFCachedURLResponseRef, CFURLRequestRef))objc_msgSend)(nsCache,
+        Boolean result = (Boolean)objc_msgSend(nsCache,
                                                sel_registerName("_cf_storeCachedResponse:forCFRequest:"),
                                                cachedResponse,
                                                request);
@@ -479,9 +411,7 @@ Boolean _CFURLCacheAddCachedResponseForRequest(CFURLCacheRef cache,
         entry->cachedResponse = (CFCachedURLResponseRef)CFRetain(cachedResponse);
 
         CFCachedURLStoragePolicy policy = CFCachedURLResponseGetStoragePolicy(cachedResponse);
-        // a cache without a directory keeps its entries in memory; its
-        // file names would otherwise resolve against the working directory.
-        if (policy == CFURLCacheStorageAllowed && cache->path) {
+        if (policy == CFURLCacheStorageAllowed) {
             if (!createCacheEntryPaths(cache, entry)) {
                 break;
             }
@@ -529,7 +459,7 @@ void CFURLCacheRemoveCachedResponseForRequest(CFURLCacheRef cache,
 {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        ((void (*)(id, SEL, CFURLRequestRef))objc_msgSend)(nsCache, sel_registerName("_cf_removeCachedResponseForRequest:"), request);
+        objc_msgSend(nsCache, sel_registerName("_cf_removeCachedResponseForRequest:"), request);
         CFRelease(nsCache);
     } else {
         _CFURLCacheRemoveCachedResponseForRequest(cache, request);
@@ -552,7 +482,7 @@ void _CFURLCacheRemoveCachedResponseForRequest(CFURLCacheRef cache,
 void CFURLCacheRemoveAllCachedResponses(CFURLCacheRef cache) {
     id nsCache = getRetainedNSCache(cache);
     if (nsCache) {
-        ((void (*)(id, SEL))objc_msgSend)(nsCache, sel_registerName("_cf_removeAllCachedResponses"));
+        objc_msgSend(nsCache, sel_registerName("_cf_removeAllCachedResponses"));
         CFRelease(nsCache);
     } else {
         _CFURLCacheRemoveAllCachedResponses(cache);
@@ -1102,9 +1032,7 @@ static Boolean evictCacheEntriesToFitResponse(_CFURLCache* cache,
 }
 
 static void cacheLog(_CFURLCache* cache, CFStringRef format, ...) {
-    // opt-in, as the messages name the cached URLs, which may carry
-    // credentials, and macOS prints nothing.
-    if (cache->disableLog != 0 || !getenv("CFURLCACHE_LOG")) {
+    if (cache->disableLog != 0) {
         return;
     }
 
