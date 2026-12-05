@@ -9,8 +9,6 @@
 #import "NSURLProtocolInternal.h"
 #import <Foundation/NSObjectInternal.h>
 #import <Foundation/NSURLRequest.h>
-#import "NSURLRequestInternal.h"
-#import <CFNetwork/CFURLRequest.h>
 #import <objc/runtime.h>
 #import <Foundation/NSURL.h>
 #import <Foundation/NSArray.h>
@@ -123,21 +121,19 @@ static NSMutableArray *sRegisteredClasses = nil;
     return [self canInitWithRequest:a] && [self canInitWithRequest:b] && ok;
 }
 
-// The properties belong to the request's CFURLRequest, so that they are
-// copied with the request and that CFNetwork's own callers see them too.
 + (id)propertyForKey:(NSString *)key inRequest:(NSURLRequest *)request
 {
-    return [(id)_CFURLRequestCopyProtocolPropertyForKey([request _CFURLRequest], (CFStringRef)key) autorelease];
+    return objc_getAssociatedObject(request, key);
 }
 
 + (void)setProperty:(id)value forKey:(NSString *)key inRequest:(NSMutableURLRequest *)request
 {
-    _CFURLRequestSetProtocolProperty([request _CFURLRequest], (CFStringRef)key, (CFTypeRef)value);
+    objc_setAssociatedObject(request, key, value, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 + (void)removePropertyForKey:(NSString *)key inRequest:(NSMutableURLRequest *)request
 {
-    _CFURLRequestSetProtocolProperty([request _CFURLRequest], (CFStringRef)key, NULL);
+    objc_setAssociatedObject(request, key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 + (BOOL)registerClass:(Class)protocolClass

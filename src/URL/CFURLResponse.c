@@ -9,14 +9,9 @@
 // okhttp Android project: http://goo.gl/ncNJYI
 
 #include "CFURLResponse.h"
-#include "CFCachedURLResponse.h"
-#include "CFURLResponseInternal.h"
-#include <CFNetwork/CFSocketStream.h>
 #include <CoreFoundation/CFNumber.h>
 #include <dispatch/dispatch.h>
 #include <stdlib.h>
-#include <string.h>
-#include <strings.h>
 #include <libkern/OSAtomic.h>
 #include "CFRuntime.h"
 #include "CFMiscUtils.h"
@@ -71,14 +66,6 @@ typedef struct _CFURLResponse {
 
     OSSpinLock parsedHeadersLock;
     ParsedHeaders* parsedHeaders;
-
-    // the TLS details of the connection: { kCFStreamPropertySSLPeerTrust: trust }
-    CFDictionaryRef sslContext;
-
-    // the HTTP message of an HTTP response; made from the other fields on
-    // demand when the response was not made from one (guarded by
-    // parsedHeadersLock)
-    CFHTTPMessageRef httpMessage;
 } _CFURLResponse;
 
 static _CFURLResponse* allocateResponse(CFAllocatorRef allocator);
@@ -119,12 +106,6 @@ static void responseDeallocate(CFTypeRef cf) {
     }
     if (response->parsedHeaders) {
         parsedHeadersDestroy(response->parsedHeaders);
-    }
-    if (response->httpMessage) {
-        CFRelease(response->httpMessage);
-    }
-    if (response->sslContext) {
-        CFRelease(response->sslContext);
     }
 }
 
@@ -210,113 +191,16 @@ CFURLResponseRef CFURLResponseCreateWithCFHTTPMessage(CFAllocatorRef allocator,
         &response->mimeType,
         (CFStringRef)CFDictionaryGetValue(response->headerFields, CFSTR("Content-Type")));
 
-    // -1 is NSURLResponseUnknownLength.
-    response->expectedLength = -1;
     CFStringRef content_length = (CFStringRef)CFDictionaryGetValue(response->headerFields, CFSTR("Content-Length"));
-    char length_text[32];
-    if (content_length != NULL && CFStringGetCString(content_length, length_text, sizeof(length_text), kCFStringEncodingASCII)) {
-        char *end;
-        long long length = strtoll(length_text, &end, 10);
-        if (end != length_text && *end == '\0' && length >= 0) {
-            response->expectedLength = length;
-        }
+    if (content_length != NULL) {
+        response->expectedLength = CFStringGetIntValue(content_length);
+    } else {
+        response->expectedLength = 0;
     }
 
     response->statusCode = CFHTTPMessageGetResponseStatusCode(responseMessage);
-    response->httpVersion = CFHTTPMessageCopyVersion(responseMessage);
-    // a copy, since the caller may go on changing its message
-    response->httpMessage = CFHTTPMessageCreateCopy(allocator, responseMessage);
 
     return response;
-}
-
-// The storage policy is the cache's to decide, from the response and the
-// request; the response does not keep it.
-CFURLResponseRef CFURLResponseCreateWithHTTPResponse(CFAllocatorRef allocator, CFURLRef url,
-                                                     CFHTTPMessageRef responseMessage,
-                                                     CFCachedURLStoragePolicy storagePolicy)
-{
-    if (url == NULL || responseMessage == NULL) {
-        return NULL;
-    }
-    return CFURLResponseCreateWithCFHTTPMessage(allocator, url, responseMessage);
-}
-
-static CFHTTPMessageRef createMessageFromFields(CFURLResponseRef response) {
-    CFHTTPMessageRef message = CFHTTPMessageCreateResponse(kCFAllocatorDefault, response->statusCode, NULL,
-                                                           response->httpVersion ? response->httpVersion : kCFHTTPVersion1_1);
-    if (message && response->headerFields) {
-        CFIndex count = CFDictionaryGetCount(response->headerFields);
-        const void **keys = malloc(sizeof(void *) * count);
-        const void **values = malloc(sizeof(void *) * count);
-        CFDictionaryGetKeysAndValues(response->headerFields, keys, values);
-        for (CFIndex i = 0; i < count; i++) {
-            CFHTTPMessageSetHeaderFieldValue(message, (CFStringRef)keys[i], (CFStringRef)values[i]);
-        }
-        free(keys);
-        free(values);
-    }
-    return message;
-}
-
-// NULL for a response that is not an HTTP one.
-CFHTTPMessageRef CFURLResponseGetHTTPResponse(CFURLResponseRef response) {
-    if (!response->isHTTPResponse) {
-        return NULL;
-    }
-    _CFURLResponse* mutableResponse = (_CFURLResponse*)response;
-    OSSpinLockLock(&mutableResponse->parsedHeadersLock);
-    CFHTTPMessageRef message = mutableResponse->httpMessage;
-    OSSpinLockUnlock(&mutableResponse->parsedHeadersLock);
-    if (message) {
-        return message;
-    }
-
-    // a response from an archive or a parcel: made without the lock held, and
-    // a message made meanwhile wins
-    CFHTTPMessageRef created = createMessageFromFields(response);
-    OSSpinLockLock(&mutableResponse->parsedHeadersLock);
-    if (!mutableResponse->httpMessage) {
-        mutableResponse->httpMessage = created;
-        created = NULL;
-    }
-    message = mutableResponse->httpMessage;
-    OSSpinLockUnlock(&mutableResponse->parsedHeadersLock);
-    if (created) {
-        CFRelease(created);
-    }
-    return message;
-}
-
-// Replaces the MIME type, as a loader does once it has sniffed the content.
-// Not safe while another thread reads the type.
-void CFURLResponseSetMIMEType(CFURLResponseRef response, CFStringRef mimeType) {
-    _CFURLResponse* mutableResponse = (_CFURLResponse*)response;
-    CFStringRef copy = mimeType ? CFStringCreateCopy(CFGetAllocator(response), mimeType) : NULL;
-    CFStringRef old = mutableResponse->mimeType;
-    mutableResponse->mimeType = copy;
-    if (old) {
-        CFRelease(old);
-    }
-}
-
-// The TLS details of the connection that gave the response: the server's
-// trust, under kCFStreamPropertySSLPeerTrust. NULL for a response that did
-// not come over TLS.
-CFDictionaryRef _CFURLResponseGetSSLCertificateContext(CFURLResponseRef response) {
-    return response->sslContext;
-}
-
-// Set once, by the connection, before the response is handed out.
-void __CFURLResponseSetSSLPeerTrust(CFURLResponseRef response, CFTypeRef peerTrust) {
-    _CFURLResponse* mutableResponse = (_CFURLResponse*)response;
-    if (mutableResponse->sslContext != NULL || peerTrust == NULL) {
-        return;
-    }
-    const void* keys[] = { kCFStreamPropertySSLPeerTrust };
-    const void* values[] = { peerTrust };
-    mutableResponse->sslContext = CFDictionaryCreate(CFGetAllocator(response), keys, values, 1,
-                                                     &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 }
 
 CFURLResponseRef CFURLResponseCreateCopy(CFAllocatorRef allocator, CFURLResponseRef response) {
@@ -344,104 +228,9 @@ int64_t CFURLResponseGetExpectedContentLength(CFURLResponseRef response) {
     return response->expectedLength;
 }
 
-/* The file name a Content-Disposition header gives (RFC 6266): filename*= (RFC 5987, percent-encoded
-   UTF-8) wins over filename=, quoted or not. Only its last path component is kept. */
-static CFStringRef copyContentDispositionFilename(CFStringRef header) {
-    char buf[1024];
-    if (!CFStringGetCString(header, buf, sizeof(buf), kCFStringEncodingUTF8)) {
-        return NULL;
-    }
-    char name[1024];
-    CFStringRef result = NULL;
-    for (int extended = 1; extended >= 0 && result == NULL; extended--) {
-        const char *key = extended ? "filename*=" : "filename=";
-        size_t keyLength = strlen(key);
-        const char *p = buf;
-        /* A parameter starts the header or follows a ';' and spaces. */
-        while (*p != '\0') {
-            const char *start = p;
-            while (start > buf && (start[-1] == ' ' || start[-1] == '\t')) {
-                start--;
-            }
-            if ((start == buf || start[-1] == ';') && strncasecmp(p, key, keyLength) == 0) {
-                break;
-            }
-            p++;
-        }
-        if (*p == '\0') {
-            continue;
-        }
-        p += keyLength;
-        size_t n = 0;
-        if (*p == '"') {
-            for (p++; *p != '\0' && *p != '"' && n < sizeof(name) - 1; p++) {
-                if (*p == '\\' && p[1] != '\0') {
-                    p++;
-                }
-                name[n++] = *p;
-            }
-        } else {
-            for (; *p != '\0' && *p != ';' && *p != ' ' && *p != '\t' && n < sizeof(name) - 1; p++) {
-                name[n++] = *p;
-            }
-        }
-        name[n] = '\0';
-        const char *value = name;
-        if (extended) {
-            /* charset'language'value */
-            const char *quote = strchr(name, '\'');
-            const char *second = quote != NULL ? strchr(quote + 1, '\'') : NULL;
-            if (second == NULL) {
-                continue;
-            }
-            value = second + 1;
-            CFStringRef encoded = CFStringCreateWithCString(kCFAllocatorDefault, value, kCFStringEncodingUTF8);
-            if (encoded != NULL) {
-                result = CFURLCreateStringByReplacingPercentEscapes(kCFAllocatorDefault, encoded, CFSTR(""));
-                CFRelease(encoded);
-            }
-        } else {
-            result = CFStringCreateWithCString(kCFAllocatorDefault, value, kCFStringEncodingUTF8);
-            if (result == NULL) {
-                result = CFStringCreateWithCString(kCFAllocatorDefault, value, kCFStringEncodingISOLatin1);
-            }
-        }
-    }
-    if (result == NULL) {
-        return NULL;
-    }
-    /* No directories: keep what follows the last slash. */
-    CFIndex length = CFStringGetLength(result);
-    CFIndex start = 0;
-    for (CFIndex i = 0; i < length; i++) {
-        UniChar c = CFStringGetCharacterAtIndex(result, i);
-        if (c == '/' || c == '\\') {
-            start = i + 1;
-        }
-    }
-    if (start >= length) {
-        CFRelease(result);
-        return NULL;
-    }
-    if (start > 0) {
-        CFStringRef last = CFStringCreateWithSubstring(kCFAllocatorDefault, result, CFRangeMake(start, length - start));
-        CFRelease(result);
-        result = last;
-    }
-    return result;
-}
-
 CFStringRef CFURLResponseCopySuggestedFilename(CFURLResponseRef response) {
     if (response->url == NULL) {
         return NULL;
-    }
-    CFStringRef disposition = response->headerFields != NULL
-        ? CFDictionaryGetValue(response->headerFields, CFSTR("Content-Disposition")) : NULL;
-    if (disposition != NULL && CFGetTypeID(disposition) == CFStringGetTypeID()) {
-        CFStringRef name = copyContentDispositionFilename(disposition);
-        if (name != NULL) {
-            return name;
-        }
     }
     CFStringRef str = CFURLCopyLastPathComponent(response->url);
     if (str == NULL || CFStringGetLength(str) == 0) {

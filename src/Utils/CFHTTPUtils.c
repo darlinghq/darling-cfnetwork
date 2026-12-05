@@ -144,12 +144,12 @@ Boolean _CFHTTPParseContentTypeField(CFStringRef* textEncoding,
     static CFCharacterSetRef semicolonSet;
     static CFCharacterSetRef equalSignSet;
     static CFCharacterSetRef notSpaceSet;
-    static __CFOnceToken once = 0L;
-    CF_ONCE_BEGIN(once)
+    static dispatch_once_t once = 0L;
+    dispatch_once(&once, ^{
         semicolonSet = CFCharacterSetCreateWithCharactersInString(kCFAllocatorDefault, CFSTR(";"));
         equalSignSet = CFCharacterSetCreateWithCharactersInString(kCFAllocatorDefault, CFSTR("="));
         notSpaceSet = CFCharacterSetCreateInvertedSet(kCFAllocatorDefault, CFCharacterSetGetPredefined(kCFCharacterSetWhitespace));
-    CF_ONCE_END(once);
+    });
     CFRange found = CFRangeMake(0, 0);
     CFIndex length = CFStringGetLength(content_type);
     CFRange needle = CFRangeMake(0, length);
@@ -160,8 +160,8 @@ Boolean _CFHTTPParseContentTypeField(CFStringRef* textEncoding,
     if (CFStringFindCharacterFromSet(content_type, semicolonSet, needle, 0, &found)) {
         needle = CFRangeMake(found.location + found.length, length - (found.location + found.length));
         mimeTypeEnd = found.location - 1;
-        if (CFStringFindWithOptionsAndLocale(content_type, CFSTR("charset="), needle, kCFCompareCaseInsensitive, NULL, &found)) {
-            charsetStart = found.location + found.length;
+        if (CFStringFindWithOptionsAndLocale(content_type, CFSTR("charset="), needle, 0, NULL, &found)) {
+            charsetStart = found.location;
         }
     }
 
@@ -175,21 +175,17 @@ Boolean _CFHTTPParseContentTypeField(CFStringRef* textEncoding,
     }
 
     if (charsetStart != -1 && textEncoding) {
-        CFIndex charsetLimit = length;
+
         needle = CFRangeMake(charsetStart, length - charsetStart);
-        if (CFStringFindCharacterFromSet(content_type, semicolonSet, needle, 0, &found)) {
-            charsetLimit = found.location;
+        if (CFStringFindCharacterFromSet(content_type, notSpaceSet, needle, 0, &found)) {
+            charsetStart = found.location;
         }
-        while (charsetStart < charsetLimit && CFStringGetCharacterAtIndex(content_type, charsetStart) == '"') {
-            charsetStart++;
+
+        if (CFStringFindCharacterFromSet(content_type, notSpaceSet, needle, kCFCompareBackwards, &found)) {
+            charsetEnd = found.location;
         }
-        charsetEnd = charsetLimit - 1;
-        while (charsetEnd >= charsetStart && (CFStringGetCharacterAtIndex(content_type, charsetEnd) == '"' || CFStringGetCharacterAtIndex(content_type, charsetEnd) == ' ')) {
-            charsetEnd--;
-        }
-        if (charsetEnd >= charsetStart) {
-            *textEncoding = CFStringCreateWithSubstring(kCFAllocatorDefault, content_type, CFRangeMake(charsetStart, charsetEnd - charsetStart + 1));
-        }
+
+        *textEncoding = CFStringCreateWithSubstring(kCFAllocatorDefault, content_type, CFRangeMake(charsetStart, charsetEnd - charsetStart + 1));
     }
 
     if (mimeTypeEnd - mimeTypeStart > 0 && mimeType) {
