@@ -155,8 +155,8 @@ add_dependencies(CFNetwork
 
 # The ppc slice (opt-in, see cmake/darling_ppc.cmake), as far as it goes: a library of the sources that existed on Mac OS X 10.5
 # (the CF level API, NSURLRequest/NSURLConnection/NSHTTP* and the stream, host and cookie code); NSURLSession and what is built on
-# libcurl are Mac OS X 10.9 and later. SystemConfiguration, Security (SSL), CommonCrypto and dns_sd are not in the ppc slice yet, so
-# their symbols stay undefined (ALLOW_UNDEFINED).
+# libcurl are Mac OS X 10.9 and later. It links the ppc slices of the libraries it uses. Security's ppc slice has no SecureTransport
+# (SSL*) yet and CommonCrypto has none: those functions stay undefined (ALLOW_UNDEFINED), looked up when they are first called.
 if (DARLING_PPC)
 	set(cfnetwork_ppc_sources ${cfnetwork_sources})
 	list(FILTER cfnetwork_ppc_sources EXCLUDE REGEX "NSURLSession|NSCFURLSession|NSHSTSStorage|CFNetworkATS")
@@ -175,6 +175,8 @@ if (DARLING_PPC)
 			-include "${ppc_cf_mirror}/corefoundation/macros.h" -include "${ppc_cf_mirror}/corefoundation/CoreFoundation_Prefix.h"
 		OUTPUT_NAME CFNetwork
 		INSTALL_NAME /System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork
+		LIBRARIES system objc z CoreFoundation Foundation SystemConfiguration Security
+		STATIC_LIBGCC
 		ALLOW_UNDEFINED)
 	add_dependencies(CFNetwork_ppc cf_ppc_mirror foundation_include_ppc_mirror)
 	# the ppc slice goes into the framework's fat file once the other slices have been joined
