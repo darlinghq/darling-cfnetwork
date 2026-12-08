@@ -38,11 +38,7 @@
 #include "CFNetworkInternal.h"
 #include "CFHTTPInternal.h"
 #include <CFNetwork/CFHTTPStream.h>
-#ifdef APPORTABLE
-#include "cuEnc64.h"
-#else
-#include <security_cdsa_utils/cuEnc64.h>
-#endif
+#include <limits.h>
 
 #if defined(__MACH__) || defined(APPORTABLE)
 #include <pthread.h>
@@ -1098,54 +1094,140 @@ void _CFHTTPAuthenticationUpdateFromResponse(CFHTTPAuthenticationRef auth, CFHTT
 
 /* extern */
 CFStringRef _CFEncodeBase64(CFAllocatorRef allocator, CFDataRef inputData) {
-	
-	unsigned outDataLen;	
-	CFStringRef result = NULL;
-	unsigned char *outData = cuEnc64(CFDataGetBytePtr(inputData), CFDataGetLength(inputData), &outDataLen);
-	
-	if(outData) {
-		
-		/* current cuEnc64 appends \n and NULL, trim them */
-		unsigned char *c = outData + outDataLen - 1;
-		while((*c == '\n') || (*c == '\0')) {
-			c--;
-			outDataLen--;
-		}
+	static const char kB64Encode[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	if (inputData == NULL)
+		return NULL;
 
-		result = CFStringCreateWithBytes(allocator, outData, outDataLen, kCFStringEncodingASCII, FALSE);
-		free(outData);
+	CFIndex inLen = CFDataGetLength(inputData);
+	if (inLen < 0)
+		return NULL;
+	if (inLen == 0)
+		return CFStringCreateWithBytes(allocator, (const UInt8 *)"", 0, kCFStringEncodingASCII, FALSE);
+	if ((size_t)inLen > ((size_t)LONG_MAX / 4) * 3)
+		return NULL;
+
+	size_t n = (size_t)inLen;
+	size_t outLen = ((n + 2) / 3) * 4;
+	UInt8 stackBuf[1024];
+	UInt8 *outBuf = (outLen <= sizeof(stackBuf)) ? stackBuf : (UInt8 *)malloc(outLen);
+	if (outBuf == NULL)
+		return NULL;
+
+	const UInt8 *in = CFDataGetBytePtr(inputData);
+	size_t i = 0, o = 0;
+	while (i + 3 <= n) {
+		uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | (uint32_t)in[i + 2];
+		outBuf[o++] = (UInt8)kB64Encode[(v >> 18) & 0x3F];
+		outBuf[o++] = (UInt8)kB64Encode[(v >> 12) & 0x3F];
+		outBuf[o++] = (UInt8)kB64Encode[(v >> 6) & 0x3F];
+		outBuf[o++] = (UInt8)kB64Encode[v & 0x3F];
+		i += 3;
 	}
-	
+	if (i < n) {
+		size_t rem = n - i;
+		uint32_t v = ((uint32_t)in[i] << 16) | (rem == 2 ? ((uint32_t)in[i + 1] << 8) : 0);
+		outBuf[o++] = (UInt8)kB64Encode[(v >> 18) & 0x3F];
+		outBuf[o++] = (UInt8)kB64Encode[(v >> 12) & 0x3F];
+		outBuf[o++] = (rem == 2) ? (UInt8)kB64Encode[(v >> 6) & 0x3F] : (UInt8)'=';
+		outBuf[o++] = (UInt8)'=';
+	}
+
+	CFStringRef result = CFStringCreateWithBytes(allocator, outBuf, (CFIndex)o, kCFStringEncodingASCII, FALSE);
+	if (outBuf != stackBuf)
+		free(outBuf);
 	return result;
 }
 
+static int b64DecodeChar(UInt8 c) {
+	if (c >= 'A' && c <= 'Z') return c - 'A';
+	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+	if (c >= '0' && c <= '9') return c - '0' + 52;
+	if (c == '+') return 62;
+	if (c == '/') return 63;
+	return -1;
+}
+
+static int isAsciiSpace(UInt8 c) {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
 
 /* extern */
 CFDataRef _CFDecodeBase64(CFAllocatorRef allocator, CFStringRef str) {
-	
-	CFDataRef result = NULL;
+	if (str == NULL)
+		return NULL;
+
+	CFIndex strLen = CFStringGetLength(str);
+	if (strLen <= 0)
+		return NULL;
+
+	CFRange fullRange = CFRangeMake(0, strLen);
+	CFIndex byteLen = 0;
+	CFIndex converted = CFStringGetBytes(str, fullRange, kCFStringEncodingASCII, 0, FALSE, NULL, 0, &byteLen);
+	if (converted != strLen || byteLen <= 0)
+		return NULL;
+
 	UInt8 stack_buffer[1024];
-	UInt8* buffer = stack_buffer;
-	CFIndex length = sizeof(stack_buffer);
+	UInt8 *buffer = (byteLen <= (CFIndex)sizeof(stack_buffer)) ? stack_buffer : (UInt8 *)CFAllocatorAllocate(allocator, byteLen, 0);
+	if (buffer == NULL)
+		return NULL;
 
-	buffer = _CFStringGetOrCreateCString(allocator, str, buffer, &length, kCFStringEncodingASCII);
-
-	if (buffer) {
-		unsigned decoded;
-		unsigned char* decode = cuDec64(buffer, length, &decoded);
-		
+	converted = CFStringGetBytes(str, fullRange, kCFStringEncodingASCII, 0, FALSE, buffer, byteLen, NULL);
+	if (converted != strLen) {
 		if (buffer != stack_buffer)
 			CFAllocatorDeallocate(allocator, buffer);
-		
-		/*
-		** Don't use CFDataCreateWithBytesNoCopy since the bytes might
-		** be backed by the stack buffer (stack_buffer).
-		*/
-		if (decode) {
-			result = CFDataCreate(allocator, decode, decoded);
-			free(decode);
-		}
+		return NULL;
 	}
+
+	CFDataRef result = NULL;
+	size_t rawLen = (size_t)byteLen;
+
+	UInt8 cleanStack[1024];
+	UInt8 *clean = (rawLen <= sizeof(cleanStack)) ? cleanStack : (UInt8 *)malloc(rawLen);
+	if (clean != NULL) {
+		size_t cleanLen = 0;
+		for (size_t i = 0; i < rawLen; i++) {
+			if (!isAsciiSpace(buffer[i]))
+				clean[cleanLen++] = buffer[i];
+		}
+
+		if (cleanLen > 0 && (cleanLen % 4) == 0) {
+			size_t maxOut = (cleanLen / 4) * 3;
+			UInt8 *decoded = (UInt8 *)malloc(maxOut);
+			if (decoded != NULL) {
+				size_t o = 0;
+				int ok = 1;
+				for (size_t i = 0; i < cleanLen; i += 4) {
+					int pad = 0;
+					if (clean[i + 3] == '=') pad++;
+					if (clean[i + 2] == '=') pad++;
+					if (pad > 0 && i + 4 != cleanLen) { ok = 0; break; }
+					if (clean[i + 2] == '=' && clean[i + 3] != '=') { ok = 0; break; }
+
+					int v0 = b64DecodeChar(clean[i]);
+					int v1 = b64DecodeChar(clean[i + 1]);
+					int v2 = (clean[i + 2] == '=') ? 0 : b64DecodeChar(clean[i + 2]);
+					int v3 = (clean[i + 3] == '=') ? 0 : b64DecodeChar(clean[i + 3]);
+					if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) { ok = 0; break; }
+					if (pad == 2 && (v1 & 0x0F) != 0) { ok = 0; break; }
+					if (pad == 1 && (v2 & 0x03) != 0) { ok = 0; break; }
+
+					uint32_t triple = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) | ((uint32_t)v2 << 6) | (uint32_t)v3;
+					decoded[o++] = (UInt8)((triple >> 16) & 0xFF);
+					if (pad < 2) decoded[o++] = (UInt8)((triple >> 8) & 0xFF);
+					if (pad < 1) decoded[o++] = (UInt8)(triple & 0xFF);
+				}
+				if (ok) {
+					result = CFDataCreate(allocator, decoded, (CFIndex)o);
+				}
+				free(decoded);
+			}
+		}
+		if (clean != cleanStack)
+			free(clean);
+	}
+
+	if (buffer != stack_buffer)
+		CFAllocatorDeallocate(allocator, buffer);
 
 	return result;
 }
