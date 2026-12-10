@@ -815,8 +815,71 @@ CFURLStorageSessionRef __CFURLRequestGetStorageSession(CFURLRequestRef request) 
     return request->_storageSession;
 }
 
+// The HTTP loader accepts a missing authority delimiter. Preserve the URL
+// exposed by NSURLRequest and use the repaired URL only for the transfer.
+static CFURLRef copyHTTPTransferURL(CFAllocatorRef allocator, CFURLRef url) {
+    if (!url) {
+        return NULL;
+    }
+
+    CFStringRef host = CFURLCopyHostName(url);
+    if (host) {
+        CFRelease(host);
+        return CFRetain(url);
+    }
+
+    CFStringRef scheme = CFURLCopyScheme(url);
+    if (!scheme) {
+        return CFRetain(url);
+    }
+    Boolean isHTTP = CFStringCompare(scheme, CFSTR("http"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
+        CFStringCompare(scheme, CFSTR("https"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    CFIndex start = CFStringGetLength(scheme) + 1;
+    CFRelease(scheme);
+    if (!isHTTP) {
+        return CFRetain(url);
+    }
+
+    CFStringRef string = CFURLGetString(url);
+    CFIndex length = CFStringGetLength(string);
+    if (start >= length || CFStringGetCharacterAtIndex(string, start - 1) != ':') {
+        return CFRetain(url);
+    }
+    CFIndex authority = start;
+    if (CFStringGetCharacterAtIndex(string, authority) == '/') {
+        ++authority;
+    }
+    if (authority == length || CFStringGetCharacterAtIndex(string, authority) == '/') {
+        return CFRetain(url);
+    }
+
+    CFMutableStringRef repaired = CFStringCreateMutableCopy(allocator, 0, string);
+    if (!repaired) {
+        return CFRetain(url);
+    }
+    CFStringInsert(repaired, start, authority == start ? CFSTR("//") : CFSTR("/"));
+    CFURLRef result = CFURLCreateWithString(allocator, repaired, NULL);
+    CFRelease(repaired);
+    if (result) {
+        host = CFURLCopyHostName(result);
+        if (host) {
+            Boolean validHost = CFStringGetLength(host) > 0;
+            CFRelease(host);
+            if (validHost) {
+                return result;
+            }
+        }
+        CFRelease(result);
+    }
+    return CFRetain(url);
+}
+
 CFHTTPMessageRef CFHTTPMessageCreateRequestFromURLRequest(CFAllocatorRef allocator, CFURLRequestRef request) {
-    CFHTTPMessageRef message = CFHTTPMessageCreateRequest(allocator, request->_method, request->_url, request->_version);
+    CFURLRef url = copyHTTPTransferURL(allocator, request->_url);
+    CFHTTPMessageRef message = CFHTTPMessageCreateRequest(allocator, request->_method, url, request->_version);
+    if (url) {
+        CFRelease(url);
+    }
     
     if (message == NULL) {
         return NULL;
