@@ -584,6 +584,27 @@ void _CFURLCacheRemoveAllCachedResponses(CFURLCacheRef cache) {
     OSSpinLockUnlock(&cache->lock);
 }
 
+void _CFURLCacheRemoveCachedResponsesSinceDate(CFURLCacheRef cache, CFAbsoluteTime date) {
+    OSSpinLockLock(&cache->lock);
+    {
+        CFIndex count = CFSetGetCount(cache->entries);
+        CFTypeRef* entries = (CFTypeRef*)malloc(count * sizeof(CFTypeRef));
+        if (entries) {
+            CFSetGetValues(cache->entries, entries);
+
+            for (CFIndex i = 0; i != count; ++i) {
+                CacheEntry* entry = (CacheEntry*)entries[i];
+                if (entry->creationTime > date) {
+                    removeCacheEntry(cache, entry);
+                }
+            }
+
+            free(entries);
+        }
+    }
+    OSSpinLockUnlock(&cache->lock);
+}
+
 void _CFURLCacheSetNSCache(CFURLCacheRef cache, void *nsCache) {
     OSSpinLockLock(&cache->lock);
     {

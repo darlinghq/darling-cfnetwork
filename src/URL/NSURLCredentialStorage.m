@@ -230,6 +230,52 @@ static BOOL isStorable(NSURLCredential *credential)
     }
 }
 
+// Documented: without the RemoveSynchronizableCredentials option, a synchronizable credential is not removed. The key
+// check comes with the constant, so no caller can ask yet. GUESS: the credential passed in says what it is.
+- (void)removeCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space options:(NSDictionary *)options
+{
+    if (credential.persistence != NSURLCredentialPersistenceSynchronizable)
+    {
+        [self removeCredential:credential forProtectionSpace:space];
+    }
+}
+
+// GUESS: the task forms ignore the task and go through the methods without it, so a subclass that overrides only an
+// older form still sees every call. In this class no older form calls a newer one, so this does not recurse.
+- (void)removeCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space options:(NSDictionary *)options task:(NSURLSessionTask *)task
+{
+    [self removeCredential:credential forProtectionSpace:space options:options];
+}
+
+#if __BLOCKS__
+// GUESS: the handlers are called before the method returns, on the calling thread, as the cookie storage does.
+- (void)getCredentialsForProtectionSpace:(NSURLProtectionSpace *)space task:(NSURLSessionTask *)task completionHandler:(void (^)(NSDictionary *))completionHandler
+{
+    if (completionHandler != nil)
+    {
+        completionHandler([self credentialsForProtectionSpace:space]);
+    }
+}
+
+- (void)getDefaultCredentialForProtectionSpace:(NSURLProtectionSpace *)space task:(NSURLSessionTask *)task completionHandler:(void (^)(NSURLCredential *))completionHandler
+{
+    if (completionHandler != nil)
+    {
+        completionHandler([self defaultCredentialForProtectionSpace:space]);
+    }
+}
+#endif /* __BLOCKS__ */
+
+- (void)setCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space task:(NSURLSessionTask *)task
+{
+    [self setCredential:credential forProtectionSpace:space];
+}
+
+- (void)setDefaultCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space task:(NSURLSessionTask *)task
+{
+    [self setDefaultCredential:credential forProtectionSpace:space];
+}
+
 // SPI: a storage of its own, separate from the shared one and from every other.
 // Darling keeps no credentials on disk, so the identifier names nothing and a
 // storage that isn't private is the same as a private one.
