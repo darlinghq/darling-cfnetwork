@@ -41,8 +41,7 @@ int main(void)
 
         [r setValue:@"a=1" forHTTPHeaderField:@"cookie"];
         [r addValue:@"b=2" forHTTPHeaderField:@"Cookie"];
-        [r addValue:@"c=3" forHTTPHeaderField:@"cookie"];
-        expect([[r valueForHTTPHeaderField:@"Cookie"] isEqualToString:@"a=1; b=2; c=3"], @"addValue joins cookies with a semicolon");
+        expect([[r valueForHTTPHeaderField:@"Cookie"] isEqualToString:@"a=1,b=2"], @"addValue joins cookies with a comma too");
 
         [r setAllHTTPHeaderFields:@{@"X-D": @"1", @"x-d": @"2", @"X-Keep": @"keep"}];
         [r setValue:@"3" forHTTPHeaderField:@"X-d"];

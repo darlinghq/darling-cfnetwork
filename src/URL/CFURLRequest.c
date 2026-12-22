@@ -622,11 +622,9 @@ CFIndex CFURLRequestAddValueForHTTPField(CFMutableURLRequestRef request, CFStrin
     CFIndex idx = CFURLRequestFirstFieldIndex(request, field, 0);
     if (idx != kCFNotFound) {
         // if the key already exists, append.
-        // the http delimiter is a comma, except for Cookie (RFC 6265 section 5.4).
+        // the http delimiter is a comma, on macOS for Cookie too.
         CFStringRef oldValue = CFArrayGetValueAtIndex(request->_values, idx);
-        CFStringRef format = CFStringCompare(field, CFSTR("Cookie"), kCFCompareCaseInsensitive) == kCFCompareEqualTo
-            ? CFSTR("%@; %@") : CFSTR("%@,%@");
-        CFStringRef newValue = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, format, oldValue, value);
+        CFStringRef newValue = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%@,%@"), oldValue, value);
         CFArraySetValueAtIndex(request->_values, idx, newValue);
         CFRelease(newValue);
     } else {
