@@ -66,6 +66,7 @@ static CFRunLoopRef managerLoop = NULL;
 static int s_managerLoopWokeUp;
 
 static void *CFURLConnectionManager(void *ctx);
+static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void *clientCallBackInfo);
 static void setProxy(CFReadStreamRef stream);
 static void unscheduleFromRunLoops(struct _CFURLConnection *connection);
 static void broadcastConnectionState(struct _CFURLConnection *connection, Boolean invalidateConnection);
@@ -150,6 +151,8 @@ struct _CFURLConnection {
     // Owned: openConnection() sets the Cookie header on it after the stream has been made from it.
     CFHTTPMessageRef message;
     CFURLRequestRef request;
+    // The Cookie header of the request is the store's, added by openConnection().
+    Boolean addedStoreCookie;
     CFIndex redirectCycleCount;
     CFReadStreamRef stream;
     CFReadStreamRef replacementStream;
@@ -346,6 +349,7 @@ static void openConnection(struct _CFURLConnection * connection) {
         CFURLRequestAddValueForHTTPField(alteredRequest, CFSTR("Cookie"), CFDictionaryGetValue(cookiesHeaderFields, CFSTR("Cookie")));
         CFRelease(connection->request);
         connection->request = alteredRequest;
+        connection->addedStoreCookie = true;
         CFHTTPMessageSetHeaderFieldValue(connection->message, CFSTR("Cookie"), CFDictionaryGetValue(cookiesHeaderFields, CFSTR("Cookie")));
         CFRelease(cookiesHeaderFields);
     }
@@ -556,11 +560,198 @@ static void checkTimeoutForActiveConnections() {
     }
 }
 
+static SInt32 effectivePort(CFURLRef url, CFStringRef scheme) {
+    SInt32 port = CFURLGetPortNumber(url);
+    if (port != -1) {
+        return port;
+    }
+    return CFStringCompare(scheme, CFSTR("https"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ? 443 : 80;
+}
+
+// Scheme, host and port, as the NSURLSession loader compares them.
+static Boolean sameOrigin(CFURLRef a, CFURLRef b) {
+    CFStringRef schemeA = CFURLCopyScheme(a);
+    CFStringRef schemeB = CFURLCopyScheme(b);
+    CFStringRef hostA = CFURLCopyHostName(a);
+    CFStringRef hostB = CFURLCopyHostName(b);
+    Boolean same = schemeA && schemeB && hostA && hostB &&
+        CFStringCompare(schemeA, schemeB, kCFCompareCaseInsensitive) == kCFCompareEqualTo &&
+        CFStringCompare(hostA, hostB, kCFCompareCaseInsensitive) == kCFCompareEqualTo &&
+        effectivePort(a, schemeA) == effectivePort(b, schemeB);
+    if (schemeA) CFRelease(schemeA);
+    if (schemeB) CFRelease(schemeB);
+    if (hostA) CFRelease(hostA);
+    if (hostB) CFRelease(hostB);
+    return same;
+}
+
+static void removeHeader(CFMutableURLRequestRef request, CFStringRef field) {
+    CFIndex index;
+    while ((index = CFURLRequestFirstFieldIndex(request, field, 0)) != kCFNotFound) {
+        CFURLRequestRemoveHTTPField(request, index);
+    }
+}
+
+// The request that follows a redirect (RFC 9110 section 15.4). It is a copy, so that the settings of the
+// redirected request are kept.
+static CFMutableURLRequestRef createRedirectRequest(struct _CFURLConnection *connection, CFURLRef from,
+                                                    CFURLRef to, UInt32 statusCode) {
+    CFMutableURLRequestRef request = CFURLRequestCreateMutableCopy(kCFAllocatorDefault, connection->request);
+    CFURLRequestSetURL(request, to);
+    // openConnection() adds the store's cookies for the new URL.
+    if (connection->addedStoreCookie) {
+        removeHeader(request, CFSTR("Cookie"));
+    }
+    if (!sameOrigin(from, to)) {
+        removeHeader(request, CFSTR("Authorization"));
+        removeHeader(request, CFSTR("Proxy-Authorization"));
+        removeHeader(request, CFSTR("Cookie"));
+        removeHeader(request, CFSTR("Host"));
+    }
+
+    CFStringRef method = CFURLRequestCopyHTTPMethod(request);
+    Boolean isHead = CFStringCompare(method, CFSTR("HEAD"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    Boolean isPost = CFStringCompare(method, CFSTR("POST"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    CFRelease(method);
+    if ((statusCode == 303 && !isHead) || ((statusCode == 301 || statusCode == 302) && isPost)) {
+        CFURLRequestSetHTTPMethod(request, CFSTR("GET"));
+        CFURLRequestSetHTTPBody(request, NULL);
+        CFURLRequestSetHTTPBodyStream(request, NULL);
+        removeHeader(request, CFSTR("Content-Encoding"));
+        removeHeader(request, CFSTR("Content-Language"));
+        removeHeader(request, CFSTR("Content-Length"));
+        removeHeader(request, CFSTR("Content-Location"));
+        removeHeader(request, CFSTR("Content-Type"));
+        removeHeader(request, CFSTR("Digest"));
+        removeHeader(request, CFSTR("Last-Modified"));
+        removeHeader(request, CFSTR("Transfer-Encoding"));
+    }
+    return request;
+}
+
+typedef enum {
+    kRedirectNone,
+    kRedirectFollowed,
+    // The delegate refused it: the redirect response and its body are the result.
+    kRedirectDeclined,
+    // Failed, or cancelled by the delegate.
+    kRedirectStopped
+} RedirectOutcome;
+
+static RedirectOutcome failRedirect(struct _CFURLConnection *connection, CFIndex code) {
+    CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, code, NULL);
+    connectionFailed(connection, error);
+    CFRelease(error);
+    return kRedirectStopped;
+}
+
+static Boolean isHTTPURL(CFURLRef url) {
+    CFStringRef scheme = url ? CFURLCopyScheme(url) : NULL;
+    if (scheme == NULL) {
+        return false;
+    }
+    Boolean isHTTP = CFStringCompare(scheme, CFSTR("http"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
+        CFStringCompare(scheme, CFSTR("https"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    CFRelease(scheme);
+    return isHTTP;
+}
+
+static RedirectOutcome followRedirect(struct _CFURLConnection *connection, CFURLRef finalUrl,
+                                      CFURLResponseRef response, UInt32 statusCode) {
+    CFStringRef location = (CFStringRef)CFDictionaryGetValue(CFURLResponseGetHeaderFields(response), CFSTR("Location"));
+    CFURLRef relative = location ? CFURLCreateWithString(kCFAllocatorDefault, location, finalUrl) : NULL;
+    if (relative == NULL) {
+        return failRedirect(connection, kCFURLErrorRedirectToNonExistentLocation);
+    }
+    CFURLRef url = CFURLCopyAbsoluteURL(relative);
+    CFRelease(relative);
+    CFURLRequestRef next = createRedirectRequest(connection, finalUrl, url, statusCode);
+    CFRelease(url);
+
+    // The same URL again is a loop, unless the method changed (a POST answered by a 303 to its own URL).
+    CFStringRef oldMethod = CFURLRequestCopyHTTPMethod(connection->request);
+    CFStringRef newMethod = CFURLRequestCopyHTTPMethod(next);
+    Boolean loop = CFStringCompare(location, CFURLGetString(finalUrl), 0) == kCFCompareEqualTo &&
+        CFStringCompare(oldMethod, newMethod, 0) == kCFCompareEqualTo;
+    CFRelease(oldMethod);
+    CFRelease(newMethod);
+    if (loop) {
+        CFRelease(next);
+        return failRedirect(connection, kCFErrorHTTPRedirectionLoopDetected);
+    }
+    if (++connection->redirectCycleCount > kCFURLConnectionRedirectRetryMax) {
+        CFRelease(next);
+        return failRedirect(connection, kCFURLErrorHTTPTooManyRedirects);
+    }
+
+    if (connection->handler.redirect != NULL) {
+        // the delegate returns the request retained, or NULL to refuse the redirect
+        CFURLRequestRef chosen = connection->handler.redirect(connection->handler.info, next, response);
+        CFRelease(next);
+        next = chosen;
+    }
+    // CFURLConnectionCancel() may have been called from the delegate.
+    if (!connection->valid || next == NULL) {
+        if (next != NULL) {
+            CFRelease(next);
+        }
+        return connection->valid ? kRedirectDeclined : kRedirectStopped;
+    }
+    // A body stream is not serialized (see CFHTTPMessageCreateRequestFromURLRequest), and one that was read
+    // cannot be read again: fail rather than send the request without its body.
+    if (CFURLRequestGetHTTPBodyStream(next) != NULL) {
+        CFRelease(next);
+        return failRedirect(connection, kCFURLErrorRequestBodyStreamExhausted);
+    }
+
+    // The delegate may have chosen any URL.
+    if (!isHTTPURL(CFURLRequestGetURL(next))) {
+        CFRelease(next);
+        return failRedirect(connection, kCFURLErrorUnsupportedURL);
+    }
+
+    CFHTTPMessageRef message = CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, next);
+    CFReadStreamRef stream = message ? CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, message) : NULL;
+    if (stream == NULL) {
+        if (message != NULL) {
+            CFRelease(message);
+        }
+        CFRelease(next);
+        return failRedirect(connection, kCFURLErrorUnsupportedURL);
+    }
+
+    CFRelease(connection->request);
+    connection->request = next;
+    connection->addedStoreCookie = false;
+    CFRelease(connection->message);
+    connection->message = message;
+    connection->replacementStream = stream;
+
+    CFOptionFlags flags = kCFStreamEventOpenCompleted |
+    kCFStreamEventHasBytesAvailable |
+    kCFStreamEventErrorOccurred |
+    kCFStreamEventEndEncountered;
+
+    CFReadStreamSetClient(connection->stream, flags, readStreamEvent, NULL); // unregister the context
+    setProxy(stream);
+
+    CFStreamClientContext clientContext = {
+        .version = 0,
+        .info = (void *)connection,
+        .retain = (void *(*)(void *))&noopRetain,
+        .release = (void (*)(void *))&noopRelease
+    };
+    CFReadStreamSetClient(stream, flags, readStreamEvent, &clientContext);
+    broadcastConnectionState(connection, false);
+    return kRedirectFollowed;
+}
+
 static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void *clientCallBackInfo) {
     struct _CFURLConnection *connection = (struct _CFURLConnection *)clientCallBackInfo;
     connection->lastScheduleTime = CFAbsoluteTimeGetCurrent();
 
     if (connection->response == NULL) {
+        RedirectOutcome redirect = kRedirectNone;
         CFHTTPMessageRef message = (CFHTTPMessageRef)CFReadStreamCopyProperty(stream, kCFStreamPropertyHTTPResponseHeader);
         if (message != NULL && CFHTTPMessageIsHeaderComplete(message)) {
             CFURLRef finalUrl = CFReadStreamCopyProperty(stream, kCFStreamPropertyHTTPFinalURL);
@@ -583,112 +774,8 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
 
             UInt32 statusCode = CFHTTPMessageGetResponseStatusCode(message);
 
-            if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307) {
-                CFStringRef redirect_location = (CFStringRef)CFDictionaryGetValue(CFURLResponseGetHeaderFields(response), CFSTR("Location"));
-
-                //check to make sure there is a link to redirect to and that the link is different from the current
-                if (redirect_location != NULL) {
-                    //make sure the redirect URL is different from the original
-                    if (CFStringCompare(redirect_location, CFURLGetString(finalUrl), kCFCompareCaseInsensitive) != kCFCompareEqualTo) {
-                        connection->redirectCycleCount++;
-                        if (connection->redirectCycleCount > kCFURLConnectionRedirectRetryMax) {
-                            // error here
-                            CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorHTTPTooManyRedirects, NULL);
-                            connectionFailed(connection, error);
-                            CFRelease(error);
-                            CFRelease(response);
-                            CFRelease(finalUrl);
-                            CFRelease(message);
-                            return;
-                        }
-                        else {
-                            CFURLRequestRef originalRequest = connection->request;
-
-                            CFURLRef relativeURL = CFURLCreateWithString(kCFAllocatorDefault, redirect_location, finalUrl);
-                            if (relativeURL == NULL) {
-                                CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorRedirectToNonExistentLocation, NULL);
-                                connectionFailed(connection, error);
-                                CFRelease(error);
-                                CFRelease(response);
-                                CFRelease(finalUrl);
-                                CFRelease(message);
-                                return;
-                            }
-                            CFURLRef redirectURL = CFURLCopyAbsoluteURL(relativeURL);
-                            CFRelease(relativeURL);
-
-                            CFMutableURLRequestRef redirectRequest = (CFMutableURLRequestRef)CFURLRequestCreate(kCFAllocatorDefault, redirectURL, CFURLRequestGetCachePolicy(originalRequest), CFURLRequestGetTimeout(originalRequest));
-                            CFRelease(connection->request);
-                            CFRelease(redirectURL);
-
-                            connection->request = redirectRequest;
-
-                            if (connection->handler.redirect != NULL) {
-                                //form new request from old with new URL
-
-                                CFURLRequestRef contextRequest = connection->handler.redirect(connection->handler.info, connection->request, response);
-
-                                if (contextRequest != connection->request) {
-                                    CFRelease(connection->request);
-                                    connection->request = contextRequest; // context should have returned retained
-                                }
-                                else if (contextRequest != NULL) {
-                                    CFRelease(contextRequest);
-                                }
-                            }
-
-                            if (connection->request == NULL) {
-                                type = kCFStreamEventEndEncountered;
-                            } else {
-                                CFRelease(connection->message);
-                                connection->message = CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, connection->request);
-                                CFOptionFlags flags = kCFStreamEventOpenCompleted |
-                                kCFStreamEventHasBytesAvailable |
-                                kCFStreamEventErrorOccurred |
-                                kCFStreamEventEndEncountered;
-
-                                CFReadStreamSetClient(connection->stream, flags, readStreamEvent, NULL); // unregister the context
-
-                                connection->replacementStream = CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, connection->message);
-
-                                setProxy(connection->replacementStream);
-
-                                CFStreamClientContext clientContext = {
-                                    .version = 0,
-                                    .info = (void *)connection,
-                                    .retain = (void *(*)(void *))&noopRetain,
-                                    .release = (void (*)(void *))&noopRelease
-                                };
-                                CFReadStreamSetClient(connection->replacementStream, flags, readStreamEvent, &clientContext);
-                                broadcastConnectionState(connection, false);
-                                CFRelease(response);
-                                CFRelease(finalUrl);
-                                CFRelease(message);
-                                return;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFErrorHTTPRedirectionLoopDetected, NULL);
-                        connectionFailed(connection, error);
-                        CFRelease(error);
-                        CFRelease(response);
-                        CFRelease(finalUrl);
-                        CFRelease(message);
-                        return;
-                    }
-                }
-                else
-                {
-                    CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorRedirectToNonExistentLocation, NULL);
-                    connectionFailed(connection, error);
-                    CFRelease(error);
-                    CFRelease(response);
-                    CFRelease(finalUrl);
-                    CFRelease(message);
-                    return;
-                }
+            if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) {
+                redirect = followRedirect(connection, finalUrl, response, statusCode);
             }
             else if (statusCode == 401 || statusCode == 407) {
                 CFHTTPAuthenticationRef auth = CFHTTPAuthenticationCreateFromResponse(kCFAllocatorDefault, message);
@@ -699,12 +786,21 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                     CFRelease(auth);
                 }
             }
-            connectionGotResponse(connection, response);
+            if (redirect == kRedirectNone || redirect == kRedirectDeclined) {
+                connectionGotResponse(connection, response);
+            }
+            if (redirect == kRedirectDeclined) {
+                // a stored redirect response would be replayed without being followed
+                connection->cachingState = kCachingStateNotCaching;
+            }
             CFRelease(response);
             CFRelease(finalUrl);
         }
         if (message) {
             CFRelease(message);
+        }
+        if (redirect == kRedirectFollowed || redirect == kRedirectStopped) {
+            return;
         }
     }
 
@@ -778,6 +874,7 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     struct _CFURLConnection *connection = (struct _CFURLConnection *)_CFRuntimeCreateInstance(allocator, CFURLConnectionGetTypeID(), size, NULL);
 
     connection->finished = false;
+    connection->addedStoreCookie = false;
 
     connection->request = (CFURLRequestRef)CFRetain(request);
 
