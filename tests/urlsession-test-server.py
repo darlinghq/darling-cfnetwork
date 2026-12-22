@@ -4,8 +4,16 @@
 usage: urlsession-test-server.py PORT [CERTFILE KEYFILE [TLSVERSION]]
 Binds 127.0.0.1 only. With a certificate and key it serves HTTPS, with TLSVERSION
 (1.2 or 1.3) that version only.
+
+/auth asks for user "user", password "secret": scheme=basic (the default) or
+digest (RFC 7616, qop=auth, algorithm=MD5 or SHA-256), realm=NAME, sent as UTF-8 or with
+charset=latin-1 as that; with to=URL
+it redirects there once authorized.
 """
+import base64
+import hashlib
 import json
+import re
 import ssl
 import sys
 import time
@@ -29,6 +37,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def authorized(self, scheme, realm, algorithm):
+        given = self.headers.get("Authorization", "")
+        if scheme == "basic":
+            return given == "Basic " + base64.b64encode(b"user:secret").decode()
+        if not given.startswith("Digest "):
+            return False
+        fields = {k: v.strip('"') for k, v in re.findall(r'(\w+)=("[^"]*"|[^, ]+)', given[7:])}
+        digest = {"MD5": hashlib.md5, "SHA-256": hashlib.sha256}[algorithm]
+
+        def h(text):
+            return digest(text.encode()).hexdigest()
+
+        if fields.get("nonce") != "abc123" or fields.get("uri") != self.path or fields.get("username") != "user":
+            return False
+        return fields.get("response") == h(":".join((
+            h("user:%s:secret" % realm), "abc123", fields.get("nc", ""), fields.get("cnonce", ""), "auth",
+            h(self.command + ":" + self.path))))
 
     def read_chunked(self):
         body = b""
@@ -93,6 +119,21 @@ class Handler(BaseHTTPRequestHandler):
                 "headers": {k.lower(): v for k, v in self.headers.items()},
             }
             self.reply(200, json.dumps(echo).encode(), "application/json")
+        elif url.path == "/auth":
+            scheme = query.get("scheme", "basic")
+            realm = query.get("realm", "test")
+            algorithm = query.get("algorithm", "MD5")
+            if self.authorized(scheme, realm, algorithm) and "to" in query:
+                self.reply(302, headers=[("Location", query["to"])])
+            elif self.authorized(scheme, realm, algorithm):
+                self.reply(200, b"authenticated " + body)
+            else:
+                # send_header writes Latin-1.
+                realm = realm.encode(query.get("charset", "utf-8")).decode("latin-1")
+                challenge = 'Basic realm="%s"' % realm
+                if scheme == "digest":
+                    challenge = 'Digest realm="%s", nonce="abc123", qop="auth", algorithm=%s' % (realm, algorithm)
+                self.reply(401, b"denied", headers=[("WWW-Authenticate", challenge)])
         elif url.path == "/redirect":
             status = int(query.get("status", "302"))
             self.reply(status, b"redirect body", headers=[("Location", query["to"])])
