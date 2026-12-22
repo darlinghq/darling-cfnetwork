@@ -86,6 +86,12 @@ static void __CFURLRequestDeallocate(CFTypeRef cf) {
     if (request->_values) {
         CFRelease(request->_values);
     }
+    if (request->_body) {
+        CFRelease(request->_body);
+    }
+    if (request->_stream) {
+        CFRelease(request->_stream);
+    }
     if (request->_protocolProperties) {
         CFRelease(request->_protocolProperties);
     }
