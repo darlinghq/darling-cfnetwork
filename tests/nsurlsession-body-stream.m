@@ -95,6 +95,18 @@ static NSMutableURLRequest *post(NSString *path)
 }
 @end
 
+// Follows a redirect, then calls the handler again to decline it.
+@interface FollowThenDecline : Upload
+@end
+
+@implementation FollowThenDecline
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler
+{
+    completionHandler(request);
+    completionHandler(nil);
+}
+@end
+
 static NSDictionary *finish(Upload *upload, NSString *name)
 {
     expect(dispatch_semaphore_wait(upload->done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0,
@@ -266,6 +278,13 @@ int main(int argc, char **argv)
     upload = start(request, NO, 0);
     echo = finish(upload, @"plain subclass");
     expect([echo[@"body"] isEqual:@"plain"], @"a subclass without scheduling still uploads");
+
+    upload = [[FollowThenDecline alloc] init];
+    NSURLSession *redirecting = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]
+                                                              delegate:upload delegateQueue:nil];
+    [[redirecting dataTaskWithRequest:post(@"/redirect?status=307&to=/echo")] resume];
+    echo = finish(upload, @"redirect handler called twice");
+    expect([echo[@"method"] isEqual:@"POST"], @"the second call does nothing");
 
     printf(failures == 0 ? "PASS\n" : "%d failures\n", failures);
     [pool drain];

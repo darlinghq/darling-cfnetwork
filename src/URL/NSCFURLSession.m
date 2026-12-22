@@ -1614,10 +1614,16 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return;
     }
     [_session _addDelegateBlock:^{
+        // Read and set on the transport thread.
+        __block BOOL answered = NO;
         [delegate URLSession:_session task:self willPerformHTTPRedirection:response newRequest:request completionHandler:^(NSURLRequest *chosen) {
             NSURLRequest *copy = [chosen copy];
             _NSURLSessionCurlPerform(^{
-                [self _redirectDecided:copy response:response];
+                if (!answered)
+                {
+                    answered = YES;
+                    [self _redirectDecided:copy response:response];
+                }
             });
             [copy release];
         }];
