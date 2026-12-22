@@ -144,7 +144,7 @@ __attribute__((visibility("hidden")))
     // Every stream sent so far; none can be read a second time.
     NSMutableArray *_sentBodyStreams;
     BOOL _bodyStreamScheduled;
-    BOOL _bodyStreamSignalled;
+    BOOL _bodyStreamEnded;
     _NSURLSessionUpload _upload;
     CFAbsoluteTime _bodyWaitStart;
     BOOL _sendsStream;

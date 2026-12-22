@@ -44,6 +44,17 @@ class Handler(BaseHTTPRequestHandler):
             body += chunk[:-2]
 
     def handle_any(self):
+        if self.path == "/reject-close":  # the response body comes later
+            self.send_response(413)
+            self.send_header("Content-Length", "8")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(1)
+            self.wfile.write(b"rejected")
+            self.wfile.flush()
+            time.sleep(1)
+            return
         if self.path == "/reject":  # answers without reading the body
             self.reply(413, b"rejected")
             self.wfile.flush()

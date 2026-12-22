@@ -199,19 +199,23 @@ static void checkCallback(void)
 }
 
 // A response that arrives while the upload waits for its source.
-static void checkRejected(void)
+static void checkRejected(const char *path, int64_t length)
 {
     Source source = { .text = "", .stall = 1 };
-    _NSURLSessionUpload upload = { .read = readSource, .info = &source, .length = -1 };
+    _NSURLSessionUpload upload = { .read = readSource, .info = &source, .length = length };
     char reply[4001];
-    CURLcode code = send_upload(&upload, "/reject", "POST", reply);
-    EXPECT(code == CURLE_OK, "rejected while stalled");
-    EXPECT(strcmp(reply, "rejected") == 0, "rejected while stalled");
+    CURLcode code = send_upload(&upload, path, "POST", reply);
+    if (code != CURLE_OK)
+        printf("%s, length %lld: %s\n", path, (long long)length, curl_easy_strerror(code));
+    EXPECT(code == CURLE_OK, path);
+    EXPECT(strcmp(reply, "rejected") == 0, path);
 
+    upload.rejected = 0;
     upload.waiting = 1;
     EXPECT(!_NSURLSessionUploadResponseArrived(&upload, 200) && upload.waiting, "success keeps the pause");
     upload.waiting = 0;
     EXPECT(!_NSURLSessionUploadResponseArrived(&upload, 500), "nothing to unpause");
+    EXPECT(upload.rejected, "an error status before the source stalls is kept");
 }
 
 int main(int argc, char **argv)
@@ -239,7 +243,12 @@ int main(int argc, char **argv)
     check("read error with length", "POST", "part", _NSURLSessionUploadSourceError, 9, _NSURLSessionUploadReadFailed, NULL);
 
     check("empty", "POST", "", 0, -1, _NSURLSessionUploadSucceeding, "");
-    checkRejected();
+    checkRejected("/reject", -1);
+    checkRejected("/reject-close", -1);
+    // libcurl 7.x, which Darling has, accepts a body that ends before its
+    // declared length; 8.x fails the transfer.
+    if (curl_version_info(CURLVERSION_NOW)->version_num < 0x080000)
+        checkRejected("/reject-close", 9);
 
     printf(failures == 0 ? "PASS\n" : "%d failures\n", failures);
     return failures != 0;

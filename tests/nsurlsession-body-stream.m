@@ -29,6 +29,29 @@ static NSMutableURLRequest *post(NSString *path)
     return request;
 }
 
+@interface PlainStream : NSInputStream
+{
+    int asked;
+    BOOL sent;
+}
+@end
+
+@implementation PlainStream
+- (void)open {}
+- (void)close {}
+- (NSStreamStatus)streamStatus { return sent ? NSStreamStatusAtEnd : NSStreamStatusOpen; }
+- (NSError *)streamError { return nil; }
+- (BOOL)hasBytesAvailable { return ++asked > 3; }
+- (NSInteger)read:(uint8_t *)buffer maxLength:(NSUInteger)length
+{
+    if (sent || length < 5)
+        return 0;
+    memcpy(buffer, "plain", 5);
+    sent = YES;
+    return 5;
+}
+@end
+
 // One task's delegate: gives out `bodies` streams, then none.
 @interface Upload : NSObject <NSURLSessionDataDelegate>
 {
@@ -235,6 +258,14 @@ int main(int argc, char **argv)
     [[missing uploadTaskWithRequest:post(@"/echo") fromFile:file] resume];
     finish(upload, @"missing file");
     expect([upload->error code] == NSURLErrorCannotOpenFile, @"a missing file fails the task");
+
+    // A subclass with only what reading needs: it stalls once, and has no
+    // delegate or run loop methods.
+    request = post(@"/echo");
+    [request setHTTPBodyStream:[[[PlainStream alloc] init] autorelease]];
+    upload = start(request, NO, 0);
+    echo = finish(upload, @"plain subclass");
+    expect([echo[@"body"] isEqual:@"plain"], @"a subclass without scheduling still uploads");
 
     printf(failures == 0 ? "PASS\n" : "%d failures\n", failures);
     [pool drain];

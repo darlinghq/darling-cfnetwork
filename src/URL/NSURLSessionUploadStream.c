@@ -23,6 +23,8 @@ static size_t readCallback(char *buffer, size_t size, size_t count, void *info)
 {
     _NSURLSessionUpload *upload = info;
     size_t room = size * count;
+    if (upload->rejected)
+        return 0;
     if (upload->length >= 0)
     {
         // Bytes past the declared length are not part of the body.
@@ -63,10 +65,12 @@ const char *_NSURLSessionUploadConfigure(_NSURLSessionUpload *upload, CURL *easy
 
 int _NSURLSessionUploadResponseArrived(_NSURLSessionUpload *upload, long status)
 {
-    if (status < 300 || !upload->waiting)
+    if (status < 300)
         return 0;
+    upload->rejected = 1;
+    int waiting = upload->waiting;
     upload->waiting = 0;
-    return 1;
+    return waiting;
 }
 
 int64_t _NSURLSessionUploadBodyBytes(const _NSURLSessionUpload *upload, int64_t uploaded)

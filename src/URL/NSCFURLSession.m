@@ -82,6 +82,20 @@ static void deliverMetrics(__NSCFURLSession *session, NSURLSessionTask *task, NS
 - (void)_taskDidFinish:(NSURLSessionTask *)task;
 @end
 
+// Scheduling takes over the stream's delegate, and an NSInputStream subclass
+// need not implement either: then the stream is only polled.
+static BOOL canScheduleStream(NSInputStream *stream)
+{
+    SEL needed[] = { @selector(delegate), @selector(setDelegate:), @selector(scheduleInRunLoop:forMode:), @selector(removeFromRunLoop:forMode:) };
+    for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); i++)
+    {
+        if ([stream methodForSelector:needed[i]] == [NSInputStream instanceMethodForSelector:needed[i]])
+            return NO;
+    }
+    id delegate = [stream delegate];
+    return delegate == nil || delegate == stream;
+}
+
 // A run loop mode of the transport thread with only body streams in it.
 static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStream";
 
@@ -304,7 +318,9 @@ static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStrea
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL completionHandler:(DataTaskCompletionHandler)completionHandler
 {
     NSError *error = nil;
-    NSData *body = [NSData dataWithContentsOfURL:fileURL options:NSDataReadingMappedIfSafe error:&error];
+    // Read, not mapped: a mapped file that shrinks before it is sent kills the
+    // process.
+    NSData *body = [NSData dataWithContentsOfURL:fileURL options:0 error:&error];
     return [self _uploadTaskWithRequest:request body:body error:body != nil ? nil : error completionHandler:completionHandler];
 }
 
@@ -843,7 +859,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         [_bodyStream removeFromRunLoop:[NSRunLoop currentRunLoop] forMode:kBodyStreamMode];
         _bodyStreamScheduled = NO;
     }
-    _bodyStreamSignalled = NO;
+    _bodyStreamEnded = NO;
     if (_sendsStream)
         [_bodyStream close];
     _upload.waiting = 0;
@@ -1157,11 +1173,13 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return _NSURLSessionUploadSourceError;
     if (status == NSStreamStatusAtEnd)
         return _NSURLSessionUploadSourceEnd;
-    if (status == NSStreamStatusOpening || !([_bodyStream hasBytesAvailable] || _bodyStreamSignalled))
+    if (status == NSStreamStatusOpening || ![_bodyStream hasBytesAvailable])
     {
         // hasBytesAvailable may stay NO on a stream that has ended until it is
-        // read, which could block; a scheduled stream says when not to.
-        if (!_bodyStreamScheduled)
+        // read, which could block; a scheduled stream reports the end.
+        if (_bodyStreamEnded && status != NSStreamStatusOpening)
+            return _NSURLSessionUploadSourceEnd;
+        if (!_bodyStreamScheduled && canScheduleStream(_bodyStream))
         {
             [_bodyStream setDelegate:self];
             [_bodyStream scheduleInRunLoop:[NSRunLoop currentRunLoop] forMode:kBodyStreamMode];
@@ -1173,15 +1191,15 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return _NSURLSessionUploadSourceWait;
     }
     _bodyWaitStart = 0;
-    _bodyStreamSignalled = NO;
     NSInteger count = [_bodyStream read:(uint8_t *)buffer maxLength:length];
     return count < 0 ? _NSURLSessionUploadSourceError : count;
 }
 
 - (void)stream:(NSStream *)stream handleEvent:(NSStreamEvent)event
 {
-    if (event == NSStreamEventHasBytesAvailable || event == NSStreamEventEndEncountered)
-        _bodyStreamSignalled = YES;
+    // Not HasBytesAvailable: it can be late, with nothing left to read.
+    if (event == NSStreamEventEndEncountered)
+        _bodyStreamEnded = YES;
 }
 
 // The transport thread does not sit in a run loop, so a paused upload runs its
@@ -1208,7 +1226,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     CFRunLoopRunInMode((CFStringRef)kBodyStreamMode, 0, false);
     NSStreamStatus status = [_bodyStream streamStatus];
     if (!suspended && status != NSStreamStatusOpening &&
-        (status != NSStreamStatusOpen || [_bodyStream hasBytesAvailable] || _bodyStreamSignalled))
+        (status != NSStreamStatusOpen || [_bodyStream hasBytesAvailable] || _bodyStreamEnded))
     {
         _upload.waiting = 0;
         [self _updatePause];
@@ -1693,6 +1711,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 {
     _taskBody = [body copy];
     _taskBodyError = [error retain];
+    _countOfBytesExpectedToSend = [_taskBody length];
 }
 
 @end
