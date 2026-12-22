@@ -293,24 +293,34 @@ static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStrea
     return [self downloadTaskWithResumeData:resumeData completionHandler:nil];
 }
 
+// Documented: the body data and body stream of the request are ignored.
+- (NSURLSessionUploadTask *)_uploadTaskWithRequest:(NSURLRequest *)request body:(NSData *)body error:(NSError *)error completionHandler:(DataTaskCompletionHandler)completionHandler
+{
+    NSURLSessionDataTask *task = [self dataTaskWithRequest:request completionHandler:completionHandler];
+    [(__NSCFURLSessionDataTask *)task _setTaskBody:body error:error];
+    return (NSURLSessionUploadTask *)task;
+}
+
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL completionHandler:(DataTaskCompletionHandler)completionHandler
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:completionHandler];
+    NSError *error = nil;
+    NSData *body = [NSData dataWithContentsOfURL:fileURL options:NSDataReadingMappedIfSafe error:&error];
+    return [self _uploadTaskWithRequest:request body:body error:body != nil ? nil : error completionHandler:completionHandler];
 }
 
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:nil];
+    return [self uploadTaskWithRequest:request fromFile:fileURL completionHandler:nil];
 }
 
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData completionHandler:(DataTaskCompletionHandler)completionHandler
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:completionHandler];
+    return [self _uploadTaskWithRequest:request body:bodyData != nil ? bodyData : [NSData data] error:nil completionHandler:completionHandler];
 }
 
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:nil];
+    return [self uploadTaskWithRequest:request fromData:bodyData completionHandler:nil];
 }
 
 - (NSURLSessionUploadTask *)uploadTaskWithStreamedRequest:(NSURLRequest *)request
@@ -624,6 +634,8 @@ static BOOL isSameOrigin(NSURL *a, NSURL *b)
     [_redirectBody release];
     [_redirectRequest release];
     [_redirectResponse release];
+    [_taskBody release];
+    [_taskBodyError release];
     [_bodyStream release];
     [_sentBodyStreams release];
     [_delegate release];
@@ -923,7 +935,14 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         [self _finishWithError:[self _errorWithCode:NSURLErrorUnsupportedURL description:@"unsupported URL"]];
         return;
     }
-    _sendsStream = _streamedUploadTask || [request HTTPBodyStream] != nil;
+    if (_taskBodyError != nil)
+    {
+        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithDictionary:[[self _errorWithCode:NSURLErrorCannotOpenFile description:@"cannot read the file to upload"] userInfo]];
+        [info setObject:_taskBodyError forKey:NSUnderlyingErrorKey];
+        [self _finishWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotOpenFile userInfo:info]];
+        return;
+    }
+    _sendsStream = _taskBody == nil && (_streamedUploadTask || [request HTTPBodyStream] != nil);
     if (!_sendsStream)
     {
         [self _sendRequest:request];
@@ -1042,7 +1061,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     curl->easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
 
     NSString *method = [[request HTTPMethod] uppercaseString];
-    NSData *body = _sendsStream ? nil : [request HTTPBody];
+    NSData *body = _sendsStream ? nil : (_taskBody != nil ? _taskBody : [request HTTPBody]);
     int64_t bodyLength = [body length];
     const char *bodyHeader = NULL;
     BOOL reportsProgress = _sendsStream || bodyLength != 0;
@@ -1296,6 +1315,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         [request setHTTPBody:nil];
         [request setHTTPBodyStream:nil];
         _streamedUploadTask = NO;
+        [_taskBody release];
+        _taskBody = nil;
         [dropped addObjectsFromArray:@[ @"content-type", @"content-length", @"transfer-encoding" ]];
     }
     if ([dropped count] != 0)
@@ -1666,6 +1687,12 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 - (void)_setStreamedUploadTask
 {
     _streamedUploadTask = YES;
+}
+
+- (void)_setTaskBody:(NSData *)body error:(NSError *)error
+{
+    _taskBody = [body copy];
+    _taskBodyError = [error retain];
 }
 
 @end

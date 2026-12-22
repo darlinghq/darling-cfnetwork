@@ -136,6 +136,9 @@ __attribute__((visibility("hidden")))
     void *_easy;
     void *_headerList;
     NSData *_uploadBody;
+    // What an upload task was created with; it replaces the request's body.
+    NSData *_taskBody;
+    NSError *_taskBodyError;
     // The body stream of the current or last transfer that had one.
     NSInputStream *_bodyStream;
     // Every stream sent so far; none can be read a second time.
@@ -177,6 +180,7 @@ __attribute__((visibility("hidden")))
 
 // The task's body comes from the delegate, not from the request.
 - (void)_setStreamedUploadTask;
+- (void)_setTaskBody:(NSData *)body error:(NSError *)error;
 
 @end
 

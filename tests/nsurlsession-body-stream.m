@@ -212,6 +212,30 @@ int main(int argc, char **argv)
         CFWriteStreamClose(output);
     }
 
+    // Upload tasks send their own data or file, not the request's body.
+    NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"nsurlsession-upload-body"]];
+    NSData *content = [@"from the argument" dataUsingEncoding:NSUTF8StringEncoding];
+    [content writeToURL:file atomically:YES];
+    request = post(@"/redirect?status=307&to=/echo");
+    [request setHTTPBodyStream:stream(@"from the request")];
+    for (int fromFile = 0; fromFile < 2; fromFile++)
+    {
+        upload = [[Upload alloc] init];
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]
+                                                              delegate:upload delegateQueue:nil];
+        [(fromFile ? [session uploadTaskWithRequest:request fromFile:file] : [session uploadTaskWithRequest:request fromData:content]) resume];
+        echo = finish(upload, @"upload task");
+        expect([echo[@"body"] isEqual:@"from the argument"], fromFile ? @"upload from a file" : @"upload from data");
+    }
+    [[NSFileManager defaultManager] removeItemAtURL:file error:NULL];
+
+    upload = [[Upload alloc] init];
+    NSURLSession *missing = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]
+                                                          delegate:upload delegateQueue:nil];
+    [[missing uploadTaskWithRequest:post(@"/echo") fromFile:file] resume];
+    finish(upload, @"missing file");
+    expect([upload->error code] == NSURLErrorCannotOpenFile, @"a missing file fails the task");
+
     printf(failures == 0 ? "PASS\n" : "%d failures\n", failures);
     [pool drain];
     return failures != 0;
