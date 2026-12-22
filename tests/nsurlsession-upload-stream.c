@@ -109,11 +109,15 @@ static CURLcode send_upload(_NSURLSessionUpload *upload, const char *path, const
         if (running)
         {
             curl_multi_wait(multi, NULL, 0, 5, NULL);
-            if (resume || (upload->waiting && !((Source *)upload->info)->stall))
+            if (upload->waiting && !((Source *)upload->info)->stall)
+            {
+                upload->waiting = 0;
+                resume = 1;
+            }
+            if (resume)
             {
                 resume = 0;
-                upload->waiting = 0;
-                curl_easy_pause(easy, CURLPAUSE_CONT);
+                curl_easy_pause(easy, upload->waiting ? CURLPAUSE_SEND : CURLPAUSE_CONT);
             }
         }
     }
