@@ -15,16 +15,27 @@ Paths:
   /identity         the plain text with "Content-Encoding: identity"
   /cookie           Set-Cookie without a Domain attribute
   /sent-cookie      the Cookie field of the request
+  .../redirect?CODE,TO
+                    answers CODE with "Location: TO", percent-decoded, for any
+                    method; without ",TO" it sends no Location
+  /cacheable        "cached body N", N counting the requests served; it may be
+                    stored for a minute
+  /echo             method, body, Content-Type, Authorization, X-Keep and Cookie
+                    of the request, one per line, for any method; the method is
+                    also in X-Method, for HEAD
 """
 import gzip
+import itertools
 import ssl
 import sys
 import time
 import zlib
+from urllib.parse import unquote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TEXT = b"The quick brown fox jumps over the lazy dog. " * 40
 BIG = b"A" * (1 << 20)
+CACHEABLE_REQUESTS = itertools.count(1)
 
 
 def deflate(data):
@@ -46,6 +57,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if self.command == "HEAD":
+            return
         if pieces:
             size = max(1, len(body) // pieces)
             for i in range(0, len(body), size):
@@ -55,10 +68,43 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.wfile.write(body)
 
+    def redirect_or_echo(self):
+        path, _, query = self.path.partition("?")
+        if not path.endswith("/redirect") and path != "/echo":
+            return False
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if path.endswith("/redirect"):
+            code, comma, target = query.partition(",")
+            self.send_response(int(code))
+            if comma:
+                self.send_header("Location", unquote(target))
+            self.send_header("Content-Length", "8")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(b"moved it")
+            return True
+        lines = [self.command, body.decode()]
+        lines += [self.headers.get(name, "") for name in ("Content-Type", "Authorization", "X-Keep", "Cookie")]
+        self.send_body("\n".join(lines).encode(), extra=[("X-Method", self.command)])
+        return True
+
+    def do_POST(self):
+        if not self.redirect_or_echo():
+            self.send_error(404)
+
+    do_PUT = do_DELETE = do_POST
+
+    def do_HEAD(self):
+        self.do_GET()
+
     def do_GET(self):
+        if self.redirect_or_echo():
+            return
         path = self.path.split("?")[0]
         if path == "/plain":
             self.send_body(b"plain body")
+        elif path == "/cacheable":
+            self.send_body(b"cached body %d" % next(CACHEABLE_REQUESTS), extra=[("Cache-Control", "max-age=60")])
         elif path == "/sent-cookie":
             self.send_body(self.headers.get("Cookie", "").encode())
         elif path == "/gzip":
