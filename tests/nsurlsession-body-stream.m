@@ -34,7 +34,8 @@ static NSMutableURLRequest *post(NSString *path)
 {
 @public
     int bodies, asked;
-    int64_t expectedToSend;
+    BOOL answersTwice;
+    int64_t totalSent, expectedToSend;
     NSMutableData *received;
     NSError *error;
     dispatch_semaphore_t done;
@@ -52,9 +53,12 @@ static NSMutableURLRequest *post(NSString *path)
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task needNewBodyStream:(void (^)(NSInputStream *))completionHandler
 {
     completionHandler(++asked <= bodies ? stream(@"from the delegate") : nil);
+    if (answersTwice)
+        completionHandler(stream(@"from the delegate"));
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didSendBodyData:(int64_t)sent totalBytesSent:(int64_t)total totalBytesExpectedToSend:(int64_t)expected
 {
+    totalSent = total;
     expectedToSend = expected;
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data
@@ -99,6 +103,7 @@ int main(int argc, char **argv)
     expect([echo[@"body"] isEqual:@"streamed body"], @"chunked body");
     expect([echo[@"headers"][@"transfer-encoding"] isEqual:@"chunked"], @"chunked header");
     expect(upload->expectedToSend == NSURLSessionTransferSizeUnknown, @"chunked size is unknown");
+    expect(upload->totalSent == 13, @"framing is not counted");
 
     request = post(@"/echo");
     [request setHTTPMethod:@"PUT"];
@@ -113,7 +118,43 @@ int main(int argc, char **argv)
     [request setHTTPBodyStream:stream(@"short")];
     upload = start(request, NO, 0);
     finish(upload, @"short stream");
-    expect([upload->error code] == NSURLErrorUnknown, @"a stream shorter than its length fails");
+    // Without stream support every such request fails with NSURLErrorUnknown, so
+    // the reason is checked too.
+    expect([upload->error code] == NSURLErrorUnknown && [[upload->error localizedDescription] rangeOfString:@"Content-Length"].length != 0,
+        @"a stream shorter than its length fails");
+
+    request = post(@"/echo");
+    [request setHTTPBodyStream:stream(@"")];
+    [request setTimeoutInterval:3];
+    upload = start(request, NO, 0);
+    echo = finish(upload, @"empty stream");
+    expect(upload->error == nil && [echo[@"body"] isEqual:@""], @"an empty stream is an empty body");
+
+    request = post(@"/redirect?status=307&to=%2Fredirect%3Fstatus%3D307%26to%3D%2Fecho");
+    [request setHTTPBodyStream:stream(@"from the request")];
+    upload = start(request, NO, 2);
+    echo = finish(upload, @"two redirects");
+    expect(upload->asked == 2 && [echo[@"body"] isEqual:@"from the delegate"], @"each redirect asks for a new stream");
+
+    CFReadStreamRef stalled;
+    CFWriteStreamRef writer;
+    CFStreamCreateBoundPair(NULL, &stalled, &writer, 4096);
+    CFWriteStreamOpen(writer);
+    request = post(@"/reject");
+    [request setHTTPBodyStream:(NSInputStream *)stalled];
+    upload = start(request, NO, 0);
+    finish(upload, @"rejected while stalled");
+    expect(upload->error == nil, @"an error status ends a stalled upload");
+    CFWriteStreamClose(writer);
+
+    upload = [[Upload alloc] init];
+    upload->answersTwice = YES;
+    upload->bodies = 1;
+    NSURLSession *twice = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]
+                                                        delegate:upload delegateQueue:nil];
+    [[twice uploadTaskWithStreamedRequest:post(@"/echo")] resume];
+    echo = finish(upload, @"handler called twice");
+    expect([echo[@"body"] isEqual:@"from the delegate"], @"one transfer");
 
     upload = start(post(@"/echo"), YES, 1);
     echo = finish(upload, @"streamed upload task");

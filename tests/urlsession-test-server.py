@@ -44,6 +44,12 @@ class Handler(BaseHTTPRequestHandler):
             body += chunk[:-2]
 
     def handle_any(self):
+        if self.path == "/reject":  # answers without reading the body
+            self.reply(413, b"rejected")
+            self.wfile.flush()
+            time.sleep(8)
+            self.close_connection = True
+            return
         url = urlsplit(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":

@@ -138,6 +138,10 @@ __attribute__((visibility("hidden")))
     NSData *_uploadBody;
     // The body stream of the current or last transfer that had one.
     NSInputStream *_bodyStream;
+    // Every stream sent so far; none can be read a second time.
+    NSMutableArray *_sentBodyStreams;
+    BOOL _bodyStreamScheduled;
+    BOOL _bodyStreamSignalled;
     _NSURLSessionUpload _upload;
     CFAbsoluteTime _bodyWaitStart;
     BOOL _sendsStream;

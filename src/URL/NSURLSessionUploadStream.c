@@ -60,3 +60,18 @@ const char *_NSURLSessionUploadConfigure(_NSURLSessionUpload *upload, CURL *easy
     setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)upload->length);
     return upload->length < 0 ? "Transfer-Encoding: chunked" : NULL;
 }
+
+int _NSURLSessionUploadResponseArrived(_NSURLSessionUpload *upload, long status)
+{
+    if (status < 300 || !upload->waiting)
+        return 0;
+    upload->waiting = 0;
+    return 1;
+}
+
+int64_t _NSURLSessionUploadBodyBytes(const _NSURLSessionUpload *upload, int64_t uploaded)
+{
+    if (upload->length < 0 && uploaded > upload->readSoFar)
+        return upload->readSoFar;
+    return uploaded;
+}

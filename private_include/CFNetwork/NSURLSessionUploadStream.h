@@ -43,4 +43,13 @@ int64_t _NSURLSessionUploadParseLength(const char *value);
 const char *_NSURLSessionUploadConfigure(_NSURLSessionUpload *upload, CURL *easy,
     CURLcode (*setopt)(CURL *, CURLoption, ...));
 
+// Call with the status of the final response. libcurl stops sending on an error
+// status but keeps the pause of a waiting upload, so the transfer never ends.
+// Nonzero if the caller has to unpause, outside any libcurl callback.
+int _NSURLSessionUploadResponseArrived(_NSURLSessionUpload *upload, long status);
+
+// The body bytes among the uploaded ones that libcurl reports, which include
+// the framing of a chunked body.
+int64_t _NSURLSessionUploadBodyBytes(const _NSURLSessionUpload *upload, int64_t uploaded);
+
 #endif

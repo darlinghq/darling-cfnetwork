@@ -24,13 +24,13 @@ typedef struct {
     int ready;
     long last; // returned once text is used up
     int waits;
-    CURL *easy;
+    int stall; // never has anything
 } Source;
 
 static long readSource(void *info, char *buffer, size_t length)
 {
     Source *source = info;
-    if (!source->ready)
+    if (!source->ready || source->stall)
     {
         source->ready = 1;
         source->waits++;
@@ -55,22 +55,46 @@ static size_t collect(char *bytes, size_t size, size_t count, void *info)
     return size * count;
 }
 
+static _NSURLSessionUpload *current;
+static int64_t bodyBytes; // as last reported
+static int resume;
+
+static size_t header(char *bytes, size_t size, size_t count, void *info)
+{
+    int status;
+    if (sscanf(bytes, "HTTP/1.1 %d", &status) == 1 && status >= 200)
+        resume = _NSURLSessionUploadResponseArrived(current, status);
+    return size * count;
+}
+
+static int progress(void *info, curl_off_t downloadTotal, curl_off_t downloaded, curl_off_t uploadTotal, curl_off_t uploaded)
+{
+    bodyBytes = _NSURLSessionUploadBodyBytes(current, uploaded);
+    return 0;
+}
+
 // Sends one upload as the transport does: a multi handle, unpaused when the
 // source is asked again.
-static CURLcode send_upload(_NSURLSessionUpload *upload, Source *source, const char *method, char *reply)
+static CURLcode send_upload(_NSURLSessionUpload *upload, const char *path, const char *method, char *reply)
 {
     char url[256];
-    snprintf(url, sizeof(url), "%s/echo", base);
+    snprintf(url, sizeof(url), "%s%s", base, path);
+    current = upload;
+    bodyBytes = 0;
+    resume = 0;
     CURL *easy = curl_easy_init();
     reply[0] = '\0';
     curl_easy_setopt(easy, CURLOPT_URL, url);
     curl_easy_setopt(easy, CURLOPT_TIMEOUT, 10L);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, collect);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, reply);
-    const char *header = _NSURLSessionUploadConfigure(upload, easy, curl_easy_setopt);
+    curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, header);
+    curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, progress);
+    const char *framing = _NSURLSessionUploadConfigure(upload, easy, curl_easy_setopt);
     struct curl_slist *headers = curl_slist_append(NULL, "Expect:");
-    if (header != NULL)
-        headers = curl_slist_append(headers, header);
+    if (framing != NULL)
+        headers = curl_slist_append(headers, framing);
     curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
     if (strcmp(method, "POST") != 0)
         curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, method);
@@ -85,8 +109,9 @@ static CURLcode send_upload(_NSURLSessionUpload *upload, Source *source, const c
         if (running)
         {
             curl_multi_wait(multi, NULL, 0, 5, NULL);
-            if (upload->waiting)
+            if (resume || (upload->waiting && !((Source *)upload->info)->stall))
             {
+                resume = 0;
                 upload->waiting = 0;
                 curl_easy_pause(easy, CURLPAUSE_CONT);
             }
@@ -109,7 +134,7 @@ static void check(const char *name, const char *method, const char *text, long l
     Source source = { .text = text, .last = last };
     _NSURLSessionUpload upload = { .read = readSource, .info = &source, .length = length };
     char reply[4001], expected[256];
-    CURLcode code = send_upload(&upload, &source, method, reply);
+    CURLcode code = send_upload(&upload, "/echo", method, reply);
     EXPECT(source.waits > 0, name);
     EXPECT(upload.failure == failure, name);
     if (failure != _NSURLSessionUploadSucceeding)
@@ -118,6 +143,7 @@ static void check(const char *name, const char *method, const char *text, long l
         return;
     }
     EXPECT(code == CURLE_OK, name);
+    EXPECT(bodyBytes == (int64_t)strlen(body), name);
     snprintf(expected, sizeof(expected), "\"method\": \"%s\", \"body\": \"%s\"", method, body);
     EXPECT(strstr(reply, expected) != NULL, name);
     EXPECT((strstr(reply, "\"transfer-encoding\": \"chunked\"") != NULL) == (length < 0), name);
@@ -168,6 +194,22 @@ static void checkCallback(void)
     EXPECT(header != NULL && strcmp(header, "Transfer-Encoding: chunked") == 0, "chunked header");
 }
 
+// A response that arrives while the upload waits for its source.
+static void checkRejected(void)
+{
+    Source source = { .text = "", .stall = 1 };
+    _NSURLSessionUpload upload = { .read = readSource, .info = &source, .length = -1 };
+    char reply[4001];
+    CURLcode code = send_upload(&upload, "/reject", "POST", reply);
+    EXPECT(code == CURLE_OK, "rejected while stalled");
+    EXPECT(strcmp(reply, "rejected") == 0, "rejected while stalled");
+
+    upload.waiting = 1;
+    EXPECT(!_NSURLSessionUploadResponseArrived(&upload, 200) && upload.waiting, "success keeps the pause");
+    upload.waiting = 0;
+    EXPECT(!_NSURLSessionUploadResponseArrived(&upload, 500), "nothing to unpause");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -191,6 +233,9 @@ int main(int argc, char **argv)
     check("ends early", "POST", "short", 0, 9, _NSURLSessionUploadEndedEarly, NULL);
     check("read error", "POST", "part", _NSURLSessionUploadSourceError, -1, _NSURLSessionUploadReadFailed, NULL);
     check("read error with length", "POST", "part", _NSURLSessionUploadSourceError, 9, _NSURLSessionUploadReadFailed, NULL);
+
+    check("empty", "POST", "", 0, -1, _NSURLSessionUploadSucceeding, "");
+    checkRejected();
 
     printf(failures == 0 ? "PASS\n" : "%d failures\n", failures);
     return failures != 0;

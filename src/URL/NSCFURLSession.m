@@ -36,7 +36,9 @@
 #import <Foundation/NSURL.h>
 #import <Foundation/NSURLError.h>
 #import <Foundation/NSURLResponse.h>
+#import <Foundation/NSRunLoop.h>
 #import <Foundation/NSStream.h>
+#include <CoreFoundation/CFRunLoop.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <math.h>
@@ -80,7 +82,10 @@ static void deliverMetrics(__NSCFURLSession *session, NSURLSessionTask *task, NS
 - (void)_taskDidFinish:(NSURLSessionTask *)task;
 @end
 
-@interface __NSCFURLSessionDataTask () <_NSURLSessionCurlTransfer>
+// A run loop mode of the transport thread with only body streams in it.
+static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStream";
+
+@interface __NSCFURLSessionDataTask () <_NSURLSessionCurlTransfer, NSStreamDelegate>
 - (void)_setBodyObserver:(void (^)(int64_t received, int64_t expected))observer;
 - (void)_receivedHeaderLine:(const char *)bytes length:(size_t)length;
 - (size_t)_receivedBody:(const char *)bytes length:(size_t)length;
@@ -620,6 +625,7 @@ static BOOL isSameOrigin(NSURL *a, NSURL *b)
     [_redirectRequest release];
     [_redirectResponse release];
     [_bodyStream release];
+    [_sentBodyStreams release];
     [_delegate release];
     [_settings release];
     free(_curlErrorBuffer);
@@ -819,6 +825,13 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     }
     [_uploadBody release];
     _uploadBody = nil;
+    if (_bodyStreamScheduled)
+    {
+        [_bodyStream setDelegate:nil];
+        [_bodyStream removeFromRunLoop:[NSRunLoop currentRunLoop] forMode:kBodyStreamMode];
+        _bodyStreamScheduled = NO;
+    }
+    _bodyStreamSignalled = NO;
     if (_sendsStream)
         [_bodyStream close];
     _upload.waiting = 0;
@@ -917,9 +930,9 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return;
     }
 
-    // A stream is read once: sending the request again takes a new one.
+    // A stream is read once: sending it again takes a new one.
     NSInputStream *stream = _streamedUploadTask ? nil : [request HTTPBodyStream];
-    if (stream != nil && stream != _bodyStream)
+    if (stream != nil && ![_sentBodyStreams containsObject:stream])
     {
         [self _sendRequest:request withBodyStream:stream];
         return;
@@ -931,10 +944,16 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return;
     }
     [_session _addDelegateBlock:^{
+        // Read and set on the transport thread.
+        __block BOOL answered = NO;
         [delegate URLSession:_session task:self needNewBodyStream:^(NSInputStream *newStream) {
             NSInputStream *retained = [newStream retain];
             _NSURLSessionCurlPerform(^{
-                [self _sendRequest:request withBodyStream:retained];
+                if (!answered)
+                {
+                    answered = YES;
+                    [self _sendRequest:request withBodyStream:retained];
+                }
                 [retained release];
             });
         }];
@@ -953,6 +972,9 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     [stream retain];
     [_bodyStream release];
     _bodyStream = stream;
+    if (_sentBodyStreams == nil)
+        _sentBodyStreams = [[NSMutableArray alloc] init];
+    [_sentBodyStreams addObject:stream];
     [self _sendRequest:request];
 }
 
@@ -1116,20 +1138,35 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return _NSURLSessionUploadSourceError;
     if (status == NSStreamStatusAtEnd)
         return _NSURLSessionUploadSourceEnd;
-    if (status == NSStreamStatusOpening || ![_bodyStream hasBytesAvailable])
+    if (status == NSStreamStatusOpening || !([_bodyStream hasBytesAvailable] || _bodyStreamSignalled))
     {
+        // hasBytesAvailable may stay NO on a stream that has ended until it is
+        // read, which could block; a scheduled stream says when not to.
+        if (!_bodyStreamScheduled)
+        {
+            [_bodyStream setDelegate:self];
+            [_bodyStream scheduleInRunLoop:[NSRunLoop currentRunLoop] forMode:kBodyStreamMode];
+            _bodyStreamScheduled = YES;
+        }
         if (_bodyWaitStart == 0)
             _bodyWaitStart = CFAbsoluteTimeGetCurrent();
         [self _resumeBodyLater];
         return _NSURLSessionUploadSourceWait;
     }
     _bodyWaitStart = 0;
+    _bodyStreamSignalled = NO;
     NSInteger count = [_bodyStream read:(uint8_t *)buffer maxLength:length];
     return count < 0 ? _NSURLSessionUploadSourceError : count;
 }
 
-// The transport thread has no run loop to schedule the stream on, so a paused
-// upload looks at its stream again shortly.
+- (void)stream:(NSStream *)stream handleEvent:(NSStreamEvent)event
+{
+    if (event == NSStreamEventHasBytesAvailable || event == NSStreamEventEndEncountered)
+        _bodyStreamSignalled = YES;
+}
+
+// The transport thread does not sit in a run loop, so a paused upload runs its
+// streams' events and looks at its stream again shortly.
 - (void)_resumeBodyLater
 {
     void *easy = _easy;
@@ -1149,8 +1186,10 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     {
         suspended = _suspendCount > 0;
     }
+    CFRunLoopRunInMode((CFStringRef)kBodyStreamMode, 0, false);
     NSStreamStatus status = [_bodyStream streamStatus];
-    if (!suspended && status != NSStreamStatusOpening && (status != NSStreamStatusOpen || [_bodyStream hasBytesAvailable]))
+    if (!suspended && status != NSStreamStatusOpening &&
+        (status != NSStreamStatusOpen || [_bodyStream hasBytesAvailable] || _bodyStreamSignalled))
     {
         _upload.waiting = 0;
         [self _updatePause];
@@ -1281,6 +1320,13 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
                                                             headerFields:[self _pendingHeaderFields]] autorelease];
     _pendingStatusCode = 0;
     [_pendingHeaderLines removeAllObjects];
+
+    if (_sendsStream && _NSURLSessionUploadResponseArrived(&_upload, [response statusCode]))
+    {
+        _NSURLSessionCurlPerform(^{
+            [self _updatePause];
+        });
+    }
 
     // the cookies of every response, redirects included
     _NSURLSessionStoreResponseCookies(_NSURLSessionCookieStorageForRequest([self _configuration], _currentRequest), self, response);
@@ -1416,6 +1462,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 - (void)_uploadedBytes:(int64_t)uploaded
 {
     int64_t sent, expected, delta;
+    if (_sendsStream)
+        uploaded = _NSURLSessionUploadBodyBytes(&_upload, uploaded);
     @synchronized(self)
     {
         delta = uploaded - _countOfBytesSent;
