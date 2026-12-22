@@ -473,7 +473,7 @@ Boolean _CFURLCacheAddCachedResponseForRequest(CFURLCacheRef cache,
             break;
         }
 
-        CacheEntry* entry = allocateCacheEntry();
+        entry = allocateCacheEntry();
         entry->creationTime = CFAbsoluteTimeGetCurrent();
         entry->request = CFURLRequestCreateCopy(kCFAllocatorDefault, request);
         entry->cachedResponse = (CFCachedURLResponseRef)CFRetain(cachedResponse);
