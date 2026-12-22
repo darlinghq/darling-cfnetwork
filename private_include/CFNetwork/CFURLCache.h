@@ -99,6 +99,11 @@ void CFURLCacheRemoveAllCachedResponses(CFURLCacheRef cache);
 CF_EXPORT
 void _CFURLCacheRemoveAllCachedResponses(CFURLCacheRef cache);
 
+// Removes the responses stored later than date, in memory and on disk.
+// GUESS: the documented "dates later" means the time the response was stored.
+CF_EXPORT
+void _CFURLCacheRemoveCachedResponsesSinceDate(CFURLCacheRef cache, CFAbsoluteTime date);
+
 CF_EXPORT
 void _CFURLCacheSetNSCache(CFURLCacheRef cache, void *nsCache);
 

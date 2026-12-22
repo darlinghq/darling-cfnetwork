@@ -21,6 +21,7 @@
 #import <Foundation/NSPropertyList.h>
 #import <Foundation/NSURL.h>
 #import <Foundation/NSDate.h>
+#import <Foundation/NSURLSession.h>
 #import <Foundation/NSPathUtilities.h>
 
 static NSUInteger NSURLCacheDefaultMemoryCapacity = kCFURLCacheDefaultMemoryCapacity;
@@ -282,6 +283,14 @@ static BOOL cachedUserInfoHasOnlySecureClasses(id object)
 
 @end
 
+// GUESS: "the data task's request" is the one in effect, so the current request (after a redirect, the redirected
+// one), or the original request of a task that has no current one. NSURLSession here does not use the cache itself.
+static NSURLRequest* requestOfDataTask(NSURLSessionDataTask* dataTask)
+{
+    NSURLRequest* request = [dataTask currentRequest];
+    return request != nil ? request : [dataTask originalRequest];
+}
+
 @implementation NSURLCache
 
 static NSURLCache* sharedURLCache = nil;
@@ -516,6 +525,49 @@ static Boolean sharedURLCacheSet = false;
 - (void)_cf_removeAllCachedResponses
 {
     [self removeAllCachedResponses];
+}
+
+// GUESS: the data task methods go through the request methods, so a subclass that overrides only those still sees every
+// call. In this class no request method calls a task method, so this does not recurse.
+
+- (void)storeCachedResponse:(NSCachedURLResponse*)cachedResponse forDataTask:(NSURLSessionDataTask*)dataTask
+{
+    NSURLRequest* request = requestOfDataTask(dataTask);
+    if (request != nil)
+    {
+        [self storeCachedResponse:cachedResponse forRequest:request];
+    }
+}
+
+#if __BLOCKS__
+// GUESS: the handler is called before this returns, on the calling thread, as the cookie storage does.
+- (void)getCachedResponseForDataTask:(NSURLSessionDataTask*)dataTask completionHandler:(void (^)(NSCachedURLResponse*))completionHandler
+{
+    if (completionHandler == nil)
+    {
+        return;
+    }
+    NSURLRequest* request = requestOfDataTask(dataTask);
+    completionHandler(request != nil ? [self cachedResponseForRequest:request] : nil);
+}
+#endif /* __BLOCKS__ */
+
+- (void)removeCachedResponseForDataTask:(NSURLSessionDataTask*)dataTask
+{
+    NSURLRequest* request = requestOfDataTask(dataTask);
+    if (request != nil)
+    {
+        [self removeCachedResponseForRequest:request];
+    }
+}
+
+- (void)removeCachedResponsesSinceDate:(NSDate*)date
+{
+    // GUESS: a nil date removes nothing.
+    if (date != nil)
+    {
+        _CFURLCacheRemoveCachedResponsesSinceDate(_cacheRef, [date timeIntervalSinceReferenceDate]);
+    }
 }
 
 @end
