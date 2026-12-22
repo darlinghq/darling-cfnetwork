@@ -29,11 +29,57 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def read_chunked(self):
+        body = b""
+        while True:
+            line = self.rfile.readline()
+            if not line.endswith(b"\r\n"):
+                return None
+            size = int(line.split(b";")[0], 16)
+            chunk = self.rfile.read(size + 2)
+            if len(chunk) != size + 2:
+                return None
+            if size == 0:
+                return body
+            body += chunk[:-2]
+
     def handle_any(self):
+        # The response body comes later, with a length or up to the close. It
+        # says whether any request body arrived, a last chunk included.
+        if self.path in ("/reject-close", "/reject-until-close"):
+            self.send_response(413)
+            if self.path == "/reject-close":
+                self.send_header("Content-Length", "8")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            self.connection.settimeout(1)
+            try:
+                received = self.rfile.read1(4096)
+            except TimeoutError:
+                received = b""
+            self.wfile.write(b"complete" if received else b"rejected")
+            self.close_connection = True
+            return
+        if self.path == "/reject":  # answers without reading the body
+            self.reply(413, b"rejected")
+            self.wfile.flush()
+            time.sleep(8)
+            self.close_connection = True
+            return
         url = urlsplit(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length) if length else b""
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            body = self.read_chunked()
+            if body is None:  # the client gave up on the request
+                self.close_connection = True
+                return
+        else:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else b""
+            if len(body) != length:
+                self.close_connection = True
+                return
 
         if url.path == "/text":
             self.reply(200, b"hello from host\n")
