@@ -50,6 +50,9 @@ CFURLRequestNetworkServiceType CFURLRequestGetServiceType(CFURLRequestRef reques
 Boolean CFURLRequestAllowsCellularAccess(CFURLRequestRef request);
 Boolean CFURLRequestAllowsExpensiveNetworkAccess(CFURLRequestRef request);
 Boolean CFURLRequestAllowsConstrainedNetworkAccess(CFURLRequestRef request);
+Boolean CFURLRequestAllowsPersistentDNS(CFURLRequestRef request);
+Boolean CFURLRequestAssumesHTTP3Capable(CFURLRequestRef request);
+CFStringRef CFURLRequestGetCookiePartitionIdentifier(CFURLRequestRef request);
 CFStringRef CFURLRequestCopyHTTPMethod(CFURLRequestRef request);
 CFStringRef CFURLRequestCopyHTTPVersion(CFURLRequestRef request);
 CFStringRef CFURLRequestCopyValueForHTTPField(CFURLRequestRef request, CFStringRef field);
@@ -74,6 +77,9 @@ Boolean CFURLRequestSetNetworkServiceType(CFMutableURLRequestRef request, CFURLR
 Boolean CFURLRequestSetAllowsCellularAccess(CFMutableURLRequestRef request, Boolean allowed);
 Boolean CFURLRequestSetAllowsExpensiveNetworkAccess(CFMutableURLRequestRef request, Boolean allowed);
 Boolean CFURLRequestSetAllowsConstrainedNetworkAccess(CFMutableURLRequestRef request, Boolean allowed);
+Boolean CFURLRequestSetAllowsPersistentDNS(CFMutableURLRequestRef request, Boolean allowed);
+Boolean CFURLRequestSetAssumesHTTP3Capable(CFMutableURLRequestRef request, Boolean capable);
+Boolean CFURLRequestSetCookiePartitionIdentifier(CFMutableURLRequestRef request, CFStringRef identifier);
 Boolean CFURLRequestSetHTTPMethod(CFMutableURLRequestRef request, CFStringRef method);
 CFIndex CFURLRequestAddValueForHTTPField(CFMutableURLRequestRef request, CFStringRef field, CFStringRef value);
 Boolean CFURLRequestSetHTTPFields(CFMutableURLRequestRef request, CFArrayRef keys, CFArrayRef values);

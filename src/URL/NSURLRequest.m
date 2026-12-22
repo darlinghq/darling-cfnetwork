@@ -127,6 +127,21 @@ static NSTimeInterval defaultTimeout = 60.0;
     return CFURLRequestAllowsConstrainedNetworkAccess(_internal->request);
 }
 
+- (BOOL)allowsPersistentDNS
+{
+    return CFURLRequestAllowsPersistentDNS(_internal->request);
+}
+
+- (BOOL)assumesHTTP3Capable
+{
+    return CFURLRequestAssumesHTTP3Capable(_internal->request);
+}
+
+- (NSString *)cookiePartitionIdentifier
+{
+    return [[(NSString *)CFURLRequestGetCookiePartitionIdentifier(_internal->request) retain] autorelease];
+}
+
 // Keyed coding. The archive holds the URL, cache policy, timeout, main document
 // URL, network service type, cellular access, and the HTTP method, header
 // fields, body and the cookie and pipelining flags. An HTTP body stream is not
@@ -212,6 +227,13 @@ static const struct {
     [coder encodeBool:[self allowsCellularAccess] forKey:@"NS.allowsCellularAccess"];
     [coder encodeBool:[self allowsExpensiveNetworkAccess] forKey:@"NS.allowsExpensiveNetworkAccess"];
     [coder encodeBool:[self allowsConstrainedNetworkAccess] forKey:@"NS.allowsConstrainedNetworkAccess"];
+    // GUESS: the key names of these three are Darling's own, like the NS. keys above.
+    [coder encodeBool:[self allowsPersistentDNS] forKey:@"NS.allowsPersistentDNS"];
+    [coder encodeBool:[self assumesHTTP3Capable] forKey:@"NS.assumesHTTP3Capable"];
+    if ([self cookiePartitionIdentifier] != nil)
+    {
+        [coder encodeObject:[self cookiePartitionIdentifier] forKey:@"NS.cookiePartitionIdentifier"];
+    }
     if ([self HTTPMethod] != nil)
     {
         [coder encodeObject:[[[self HTTPMethod] copy] autorelease] forKey:@"NS.HTTPMethod"];
@@ -264,14 +286,17 @@ static const struct {
     NSDictionary *headers = [coder decodeObjectOfClasses:[NSSet setWithObjects:[NSDictionary class], [NSMutableDictionary class], [NSString class], [NSMutableString class], nil] forKey:@"NS.HTTPHeaders"];
     NSArray *encodings = [coder decodeObjectOfClasses:[NSSet setWithObjects:[NSArray class], [NSMutableArray class], [NSNumber class], nil] forKey:@"contentDispositionEncodingFallbackArray"];
     NSString *boundInterface = [coder decodeObjectOfClasses:[NSSet setWithObjects:[NSString class], [NSMutableString class], nil] forKey:@"boundInterfaceIdentifier"];
-    // An object that is archived but of an unexpected class decodes to nil.
+    NSString *cookiePartition = [coder decodeObjectOfClasses:[NSSet setWithObjects:[NSString class], [NSMutableString class], nil] forKey:@"NS.cookiePartitionIdentifier"];
+    // An object of a class that isn't asked for is refused under secure coding, but a plain
+    // property list value (a number, say) can come back whatever class is asked for.
     if (([coder containsValueForKey:@"NS.url"] && url == nil) ||
         ([coder containsValueForKey:@"NS.mainDocumentURL"] && mainDocumentURL == nil) ||
         ([coder containsValueForKey:@"NS.HTTPMethod"] && method == nil) ||
         ([coder containsValueForKey:@"NS.HTTPBody"] && body == nil) ||
         ([coder containsValueForKey:@"NS.HTTPHeaders"] && headers == nil) ||
         ([coder containsValueForKey:@"contentDispositionEncodingFallbackArray"] && encodings == nil) ||
-        ([coder containsValueForKey:@"boundInterfaceIdentifier"] && boundInterface == nil))
+        ([coder containsValueForKey:@"boundInterfaceIdentifier"] && boundInterface == nil) ||
+        ([coder containsValueForKey:@"NS.cookiePartitionIdentifier"] && ![cookiePartition isKindOfClass:[NSString class]]))
     {
         [self release];
         return nil;
@@ -322,6 +347,10 @@ static const struct {
     {
         CFURLRequestSetAllowsConstrainedNetworkAccess(request, [coder decodeBoolForKey:@"NS.allowsConstrainedNetworkAccess"]);
     }
+    // Both default to NO, which is what -decodeBoolForKey: gives for a missing key.
+    CFURLRequestSetAllowsPersistentDNS(request, [coder decodeBoolForKey:@"NS.allowsPersistentDNS"]);
+    CFURLRequestSetAssumesHTTP3Capable(request, [coder decodeBoolForKey:@"NS.assumesHTTP3Capable"]);
+    CFURLRequestSetCookiePartitionIdentifier(request, (CFStringRef)cookiePartition);
     if (method != nil)
     {
         CFURLRequestSetHTTPMethod(request, (CFStringRef)method);
@@ -467,6 +496,7 @@ static const struct {
 
 // The getters are inherited from NSURLRequest; the setters are written out below.
 @dynamic allowsCellularAccess, allowsExpensiveNetworkAccess, allowsConstrainedNetworkAccess;
+@dynamic allowsPersistentDNS, assumesHTTP3Capable, cookiePartitionIdentifier;
 
 - (id)_initWithCFURLRequest:(CFURLRequestRef)req
 {
@@ -514,6 +544,21 @@ static const struct {
 - (void)setAllowsConstrainedNetworkAccess:(BOOL)allow
 {
     CFURLRequestSetAllowsConstrainedNetworkAccess((CFMutableURLRequestRef)[self _CFURLRequest], allow);
+}
+
+- (void)setAllowsPersistentDNS:(BOOL)allow
+{
+    CFURLRequestSetAllowsPersistentDNS((CFMutableURLRequestRef)[self _CFURLRequest], allow);
+}
+
+- (void)setAssumesHTTP3Capable:(BOOL)capable
+{
+    CFURLRequestSetAssumesHTTP3Capable((CFMutableURLRequestRef)[self _CFURLRequest], capable);
+}
+
+- (void)setCookiePartitionIdentifier:(NSString *)identifier
+{
+    CFURLRequestSetCookiePartitionIdentifier((CFMutableURLRequestRef)[self _CFURLRequest], (CFStringRef)identifier);
 }
 
 @end
