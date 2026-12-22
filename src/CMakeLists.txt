@@ -148,11 +148,20 @@ add_framework(CFNetwork
 	#UPWARD_DEPENDENCIES
 	#	Foundation
 	LINK_FLAGS
-		"-Wl,-upward_library,${CMAKE_BINARY_DIR}/src/external/foundation/Foundation"
+		# macOS's CFNetwork exports the classes NSHost, NSNetService and NSNetServiceBrowser, which are implemented
+		# in Foundation here. The fragile i386 runtime names class symbols differently.
+		"-Wl,-upward_library,${CMAKE_BINARY_DIR}/src/external/foundation/Foundation \
+		-Xarch_i386 -Wl,-reexported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/reexport_foundation_i386.exp \
+		-Xarch_x86_64 -Wl,-reexported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/reexport_foundation.exp \
+		-Xarch_arm64 -Wl,-reexported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/reexport_foundation.exp"
 )
 add_dependencies(CFNetwork
 	Foundation
 )
+# A change to the lists relinks CFNetwork.
+set_property(TARGET CFNetwork APPEND PROPERTY LINK_DEPENDS
+	${CMAKE_CURRENT_SOURCE_DIR}/reexport_foundation_i386.exp
+	${CMAKE_CURRENT_SOURCE_DIR}/reexport_foundation.exp)
 
 # The ppc slice (opt-in, see cmake/darling_ppc.cmake), as far as it goes: a library of the sources that existed on Mac OS X 10.5
 # (the CF level API, NSURLRequest/NSURLConnection/NSHTTP* and the stream, host and cookie code); NSURLSession and what is built on
