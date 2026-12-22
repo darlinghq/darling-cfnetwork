@@ -1,6 +1,7 @@
 #import <os/object.h>
 #import <Foundation/NSURLSession.h>
 #import <dispatch/dispatch.h>
+#import "NSURLSessionUploadStream.h"
 
 @class _NSHSTSStorage, NSHTTPCookieStorage, NSURLSessionTaskMetrics, NSOperationQueue, NSString, NSData, NSSet, NSDictionary, NSMutableSet, NSMutableData, NSMutableArray, NSLock, NSHTTPURLResponse;
 
@@ -135,6 +136,12 @@ __attribute__((visibility("hidden")))
     void *_easy;
     void *_headerList;
     NSData *_uploadBody;
+    // The body stream of the current or last transfer that had one.
+    NSInputStream *_bodyStream;
+    _NSURLSessionUpload _upload;
+    CFAbsoluteTime _bodyWaitStart;
+    BOOL _sendsStream;
+    BOOL _streamedUploadTask;
     char *_curlErrorBuffer;
     NSInteger _pendingStatusCode;
     NSString *_pendingHTTPVersion;
@@ -163,6 +170,9 @@ __attribute__((visibility("hidden")))
 // as its own instead of this task reporting them to the delegate.
 - (NSURLSessionTaskMetrics *)_metrics;
 - (void)_setMetricsReportedByOwner;
+
+// The task's body comes from the delegate, not from the request.
+- (void)_setStreamedUploadTask;
 
 @end
 
