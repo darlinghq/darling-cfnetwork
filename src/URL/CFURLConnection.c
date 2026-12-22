@@ -148,6 +148,7 @@ struct _CFURLConnection {
     Boolean streamValid;
     Boolean finished;
 
+    // Owned: openConnection() sets the Cookie header on it after the stream has been made from it.
     CFHTTPMessageRef message;
     CFURLRequestRef request;
     CFIndex redirectCycleCount;
@@ -186,6 +187,11 @@ static void __CFURLConnectionDeallocate(CFTypeRef cf) {
     if (connection->request != NULL) {
         CFRelease(connection->request);
         connection->request = NULL;
+    }
+
+    if (connection->message != NULL) {
+        CFRelease(connection->message);
+        connection->message = NULL;
     }
 
     if (connection->stream != NULL) {
@@ -592,6 +598,9 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                             CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorHTTPTooManyRedirects, NULL);
                             connectionFailed(connection, error);
                             CFRelease(error);
+                            CFRelease(response);
+                            CFRelease(finalUrl);
+                            CFRelease(message);
                             return;
                         }
                         else {
@@ -664,6 +673,7 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                             if (connection->request == NULL) {
                                 type = kCFStreamEventEndEncountered;
                             } else {
+                                CFRelease(connection->message);
                                 connection->message = CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, connection->request);
                                 CFOptionFlags flags = kCFStreamEventOpenCompleted |
                                 kCFStreamEventHasBytesAvailable |
@@ -673,7 +683,6 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                                 CFReadStreamSetClient(connection->stream, flags, readStreamEvent, NULL); // unregister the context
 
                                 connection->replacementStream = CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, connection->message);
-                                CFRelease(connection->message);
 
                                 setProxy(connection->replacementStream);
 
@@ -685,6 +694,9 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                                 };
                                 CFReadStreamSetClient(connection->replacementStream, flags, readStreamEvent, &clientContext);
                                 broadcastConnectionState(connection, false);
+                                CFRelease(response);
+                                CFRelease(finalUrl);
+                                CFRelease(message);
                                 return;
                             }
                         }
@@ -694,6 +706,9 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                         CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFErrorHTTPRedirectionLoopDetected, NULL);
                         connectionFailed(connection, error);
                         CFRelease(error);
+                        CFRelease(response);
+                        CFRelease(finalUrl);
+                        CFRelease(message);
                         return;
                     }
                 }
@@ -702,6 +717,9 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                     CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorRedirectToNonExistentLocation, NULL);
                     connectionFailed(connection, error);
                     CFRelease(error);
+                    CFRelease(response);
+                    CFRelease(finalUrl);
+                    CFRelease(message);
                     return;
                 }
             }
@@ -836,9 +854,6 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
         connection->stream = NULL;
     }
 
-    if (connection->message) {
-        CFRelease(connection->message);
-    }
     CFOptionFlags flags = kCFStreamEventOpenCompleted |
     kCFStreamEventHasBytesAvailable |
     kCFStreamEventErrorOccurred |
