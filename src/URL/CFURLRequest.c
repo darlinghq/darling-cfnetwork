@@ -56,6 +56,9 @@ struct _CFURLRequest {
     Boolean _allowCellularAccess;
     Boolean _allowsExpensiveNetworkAccess;
     Boolean _allowsConstrainedNetworkAccess;
+    // Stored only: no loader acts on these, nor on the partition identifier below.
+    Boolean _allowsPersistentDNS;
+    Boolean _assumesHTTP3Capable;
     Boolean _shouldHandleCookies;
     Boolean _shouldUseHTTPPipelining;
 
@@ -66,6 +69,7 @@ struct _CFURLRequest {
     _CFURLRequestFlag _flags;
     CFArrayRef _contentDispositionEncodingFallbackArray;
     CFStringRef _boundInterfaceIdentifier;
+    CFStringRef _cookiePartitionIdentifier;
 
     Boolean _mutable;
 };
@@ -97,6 +101,9 @@ static void __CFURLRequestDeallocate(CFTypeRef cf) {
     }
     if (request->_boundInterfaceIdentifier) {
         CFRelease(request->_boundInterfaceIdentifier);
+    }
+    if (request->_cookiePartitionIdentifier) {
+        CFRelease(request->_cookiePartitionIdentifier);
     }
 }
 
@@ -143,6 +150,10 @@ static Boolean __CFURLRequestEqual(CFTypeRef cf1, CFTypeRef cf2) {
         request1->_allowCellularAccess != request2->_allowCellularAccess ||
         request1->_allowsExpensiveNetworkAccess != request2->_allowsExpensiveNetworkAccess ||
         request1->_allowsConstrainedNetworkAccess != request2->_allowsConstrainedNetworkAccess ||
+        // GUESS: these two and the cookie partition identifier count in
+        // equality, like the network access settings above.
+        request1->_allowsPersistentDNS != request2->_allowsPersistentDNS ||
+        request1->_assumesHTTP3Capable != request2->_assumesHTTP3Capable ||
         request1->_priority != request2->_priority ||
         request1->_stream != request2->_stream ||
         (request1->_flags & _kCFURLRequestFlagsAffectingEquality) !=
@@ -153,6 +164,7 @@ static Boolean __CFURLRequestEqual(CFTypeRef cf1, CFTypeRef cf2) {
     if (!__CFURLRequestOptionalEqual(request1->_url, request2->_url) ||
         !__CFURLRequestOptionalEqual(request1->_mainDocument, request2->_mainDocument) ||
         !CFEqual(request1->_method, request2->_method) ||
+        !__CFURLRequestOptionalEqual(request1->_cookiePartitionIdentifier, request2->_cookiePartitionIdentifier) ||
         !__CFURLRequestHTTPFieldsEqual(request1, request2)) {
         return false;
     }
@@ -301,6 +313,9 @@ CFURLRequestRef CFURLRequestCreate(CFAllocatorRef allocator, CFURLRef url, CFURL
     request->_allowCellularAccess = true;
     request->_allowsExpensiveNetworkAccess = true;
     request->_allowsConstrainedNetworkAccess = true;
+    request->_allowsPersistentDNS = false;
+    request->_assumesHTTP3Capable = false;
+    // GUESS: the cookie partition identifier is NULL until set.
     request->_shouldHandleCookies = true;
     request->_keys = CFArrayCreateMutable(allocator, 0, &kCFTypeArrayCallBacks);
     request->_values = CFArrayCreateMutable(allocator, 0, &kCFTypeArrayCallBacks);
@@ -354,6 +369,18 @@ Boolean CFURLRequestAllowsExpensiveNetworkAccess(CFURLRequestRef request) {
 
 Boolean CFURLRequestAllowsConstrainedNetworkAccess(CFURLRequestRef request) {
     return request->_allowsConstrainedNetworkAccess;
+}
+
+Boolean CFURLRequestAllowsPersistentDNS(CFURLRequestRef request) {
+    return request->_allowsPersistentDNS;
+}
+
+Boolean CFURLRequestAssumesHTTP3Capable(CFURLRequestRef request) {
+    return request->_assumesHTTP3Capable;
+}
+
+CFStringRef CFURLRequestGetCookiePartitionIdentifier(CFURLRequestRef request) {
+    return request->_cookiePartitionIdentifier;
 }
 
 CFStringRef CFURLRequestCopyHTTPMethod(CFURLRequestRef request) {
@@ -499,6 +526,8 @@ CFMutableURLRequestRef CFURLRequestCreateMutableCopy(CFAllocatorRef allocator, C
     newReq->_allowCellularAccess = request->_allowCellularAccess;
     newReq->_allowsExpensiveNetworkAccess = request->_allowsExpensiveNetworkAccess;
     newReq->_allowsConstrainedNetworkAccess = request->_allowsConstrainedNetworkAccess;
+    newReq->_allowsPersistentDNS = request->_allowsPersistentDNS;
+    newReq->_assumesHTTP3Capable = request->_assumesHTTP3Capable;
     newReq->_shouldHandleCookies = request->_shouldHandleCookies;
     newReq->_shouldUseHTTPPipelining = request->_shouldUseHTTPPipelining;
 
@@ -512,6 +541,8 @@ CFMutableURLRequestRef CFURLRequestCreateMutableCopy(CFAllocatorRef allocator, C
         ? (CFArrayRef)CFRetain(request->_contentDispositionEncodingFallbackArray) : NULL;
     newReq->_boundInterfaceIdentifier = request->_boundInterfaceIdentifier
         ? (CFStringRef)CFRetain(request->_boundInterfaceIdentifier) : NULL;
+    newReq->_cookiePartitionIdentifier = request->_cookiePartitionIdentifier
+        ? (CFStringRef)CFRetain(request->_cookiePartitionIdentifier) : NULL;
 
     newReq->_mutable = true;
 
@@ -596,6 +627,35 @@ Boolean CFURLRequestSetAllowsConstrainedNetworkAccess(CFMutableURLRequestRef req
         return false;
     }
     request->_allowsConstrainedNetworkAccess = allowed;
+    return true;
+}
+
+Boolean CFURLRequestSetAllowsPersistentDNS(CFMutableURLRequestRef request, Boolean allowed) {
+    if (request->_mutable == false) {
+        return false;
+    }
+    request->_allowsPersistentDNS = allowed;
+    return true;
+}
+
+Boolean CFURLRequestSetAssumesHTTP3Capable(CFMutableURLRequestRef request, Boolean capable) {
+    if (request->_mutable == false) {
+        return false;
+    }
+    request->_assumesHTTP3Capable = capable;
+    return true;
+}
+
+Boolean CFURLRequestSetCookiePartitionIdentifier(CFMutableURLRequestRef request, CFStringRef identifier) {
+    if (request->_mutable == false) {
+        return false;
+    }
+    // GUESS: copied, so that changing a mutable string later has no effect.
+    CFStringRef copy = identifier ? CFStringCreateCopy(kCFAllocatorDefault, identifier) : NULL;
+    if (request->_cookiePartitionIdentifier) {
+        CFRelease(request->_cookiePartitionIdentifier);
+    }
+    request->_cookiePartitionIdentifier = copy;
     return true;
 }
 
@@ -977,6 +1037,9 @@ CFURLRequestRef _CFURLRequestCreateFromParcel(CFAllocatorRef allocator, CFProper
     request->_allowsConstrainedNetworkAccess = true;
     PARCEL_GET_BOOL(parcel, request->_allowsExpensiveNetworkAccess, "allowsExpensiveNetworkAccess");
     PARCEL_GET_BOOL(parcel, request->_allowsConstrainedNetworkAccess, "allowsConstrainedNetworkAccess");
+    PARCEL_GET_BOOL(parcel, request->_allowsPersistentDNS, "allowsPersistentDNS");
+    PARCEL_GET_BOOL(parcel, request->_assumesHTTP3Capable, "assumesHTTP3Capable");
+    PARCEL_GET_RETAINED_OBJECT(parcel, CFString, request->_cookiePartitionIdentifier, "cookiePartitionIdentifier");
     PARCEL_GET_BOOL(parcel, request->_shouldHandleCookies, "shouldHandleCookies");
     PARCEL_GET_BOOL(parcel, request->_shouldUseHTTPPipelining, "shouldUseHTTPPipelining");
     PARCEL_GET_NUMBER(parcel, Double, double, request->_timeout, "timeout");
@@ -1020,6 +1083,9 @@ CFPropertyListRef _CFURLRequestCreateParcel(CFURLRequestRef request) {
     PARCEL_SET_BOOL(parcel, request->_allowCellularAccess, "allowCellularAccess");
     PARCEL_SET_BOOL(parcel, request->_allowsExpensiveNetworkAccess, "allowsExpensiveNetworkAccess");
     PARCEL_SET_BOOL(parcel, request->_allowsConstrainedNetworkAccess, "allowsConstrainedNetworkAccess");
+    PARCEL_SET_BOOL(parcel, request->_allowsPersistentDNS, "allowsPersistentDNS");
+    PARCEL_SET_BOOL(parcel, request->_assumesHTTP3Capable, "assumesHTTP3Capable");
+    PARCEL_SET_OBJECT(parcel, request->_cookiePartitionIdentifier, "cookiePartitionIdentifier");
     PARCEL_SET_BOOL(parcel, request->_shouldHandleCookies, "shouldHandleCookies");
     PARCEL_SET_BOOL(parcel, request->_shouldUseHTTPPipelining, "shouldUseHTTPPipelining");
     PARCEL_SET_NUMBER(parcel, Double, double, request->_timeout, "timeout");
