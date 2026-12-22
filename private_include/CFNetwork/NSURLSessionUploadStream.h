@@ -32,7 +32,7 @@ typedef struct {
     int64_t readSoFar;
     // The transfer's sending side is paused until the source has bytes.
     int waiting;
-    // An error status is in: nothing more is wanted from the source.
+    // An error status is in: nothing more is sent from the source.
     int rejected;
     _NSURLSessionUploadFailure failure;
 } _NSURLSessionUpload;
@@ -45,11 +45,12 @@ int64_t _NSURLSessionUploadParseLength(const char *value);
 const char *_NSURLSessionUploadConfigure(_NSURLSessionUpload *upload, CURL *easy,
     CURLcode (*setopt)(CURL *, CURLoption, ...));
 
-// Call with the status of the final response. On an error status the body ends
-// without waiting for the source: libcurl 7.64.1 keeps the pause of a waiting
-// upload, and reads on if the server closes the connection. Nonzero if the
-// caller has to unpause, outside any libcurl callback.
-int _NSURLSessionUploadResponseArrived(_NSURLSessionUpload *upload, long status);
+// Call with the status of the final response. On an error status the read
+// callback only pauses from then on, without ending the body: a last chunk would
+// pass a cut-off body for a complete one (RFC 9112 9.5). The caller keeps
+// clearing waiting and unpausing, outside any libcurl callback; libcurl 7.64.1
+// drops the sending side once the response ends, and the pause with it.
+void _NSURLSessionUploadResponseArrived(_NSURLSessionUpload *upload, long status);
 
 // The body bytes among the uploaded ones that libcurl reports, which include
 // the framing of a chunked body.

@@ -1216,12 +1216,23 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
 - (void)_resumeBodyOfTransfer:(void *)easy
 {
-    if (_easy != easy || !_upload.waiting)
+    if (_easy != easy || !(_upload.waiting || _upload.rejected))
         return;
     BOOL suspended;
     @synchronized(self)
     {
         suspended = _suspendCount > 0;
+    }
+    // Until the response ends, whatever pause the read callback set is lifted.
+    if (_upload.rejected)
+    {
+        if (!suspended)
+        {
+            _upload.waiting = 0;
+            [self _updatePause];
+        }
+        [self _resumeBodyLater];
+        return;
     }
     CFRunLoopRunInMode((CFStringRef)kBodyStreamMode, 0, false);
     NSStreamStatus status = [_bodyStream streamStatus];
@@ -1360,11 +1371,12 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     _pendingStatusCode = 0;
     [_pendingHeaderLines removeAllObjects];
 
-    if (_sendsStream && _NSURLSessionUploadResponseArrived(&_upload, [response statusCode]))
+    if (_sendsStream)
     {
-        _NSURLSessionCurlPerform(^{
-            [self _updatePause];
-        });
+        _NSURLSessionUploadResponseArrived(&_upload, [response statusCode]);
+        // A waiting upload is being polled already.
+        if (_upload.rejected && !_upload.waiting)
+            [self _resumeBodyLater];
     }
 
     // the cookies of every response, redirects included

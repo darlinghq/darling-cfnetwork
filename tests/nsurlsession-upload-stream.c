@@ -57,13 +57,12 @@ static size_t collect(char *bytes, size_t size, size_t count, void *info)
 
 static _NSURLSessionUpload *current;
 static int64_t bodyBytes; // as last reported
-static int resume;
 
 static size_t header(char *bytes, size_t size, size_t count, void *info)
 {
     int status;
     if (sscanf(bytes, "HTTP/1.1 %d", &status) == 1 && status >= 200)
-        resume = _NSURLSessionUploadResponseArrived(current, status);
+        _NSURLSessionUploadResponseArrived(current, status);
     return size * count;
 }
 
@@ -81,7 +80,6 @@ static CURLcode send_upload(_NSURLSessionUpload *upload, const char *path, const
     snprintf(url, sizeof(url), "%s%s", base, path);
     current = upload;
     bodyBytes = 0;
-    resume = 0;
     CURL *easy = curl_easy_init();
     reply[0] = '\0';
     curl_easy_setopt(easy, CURLOPT_URL, url);
@@ -109,15 +107,10 @@ static CURLcode send_upload(_NSURLSessionUpload *upload, const char *path, const
         if (running)
         {
             curl_multi_wait(multi, NULL, 0, 5, NULL);
-            if (upload->waiting && !((Source *)upload->info)->stall)
+            if (upload->waiting && (upload->rejected || !((Source *)upload->info)->stall))
             {
                 upload->waiting = 0;
-                resume = 1;
-            }
-            if (resume)
-            {
-                resume = 0;
-                curl_easy_pause(easy, upload->waiting ? CURLPAUSE_SEND : CURLPAUSE_CONT);
+                curl_easy_pause(easy, CURLPAUSE_CONT);
             }
         }
     }
@@ -193,7 +186,13 @@ static void checkCallback(void)
     }
     EXPECT(total == 8 && source.offset == 8, "nothing is read past the length");
 
+    size_t offset = source.offset;
     upload.length = -1;
+    upload.rejected = 1;
+    source.ready = 1; // it has bytes to give
+    EXPECT(readFunction(buffer, 1, sizeof(buffer), readData) == CURL_READFUNC_PAUSE && upload.waiting && source.offset == offset,
+        "after an error status the body pauses, unread");
+    upload.rejected = 0;
     const char *header = _NSURLSessionUploadConfigure(&upload, NULL, captureSetopt);
     EXPECT(header != NULL && strcmp(header, "Transfer-Encoding: chunked") == 0, "chunked header");
 }
@@ -211,11 +210,8 @@ static void checkRejected(const char *path, int64_t length)
     EXPECT(strcmp(reply, "rejected") == 0, path);
 
     upload.rejected = 0;
-    upload.waiting = 1;
-    EXPECT(!_NSURLSessionUploadResponseArrived(&upload, 200) && upload.waiting, "success keeps the pause");
-    upload.waiting = 0;
-    EXPECT(!_NSURLSessionUploadResponseArrived(&upload, 500), "nothing to unpause");
-    EXPECT(upload.rejected, "an error status before the source stalls is kept");
+    _NSURLSessionUploadResponseArrived(&upload, 200);
+    EXPECT(!upload.rejected, "success keeps the body");
 }
 
 int main(int argc, char **argv)
@@ -245,6 +241,7 @@ int main(int argc, char **argv)
     check("empty", "POST", "", 0, -1, _NSURLSessionUploadSucceeding, "");
     checkRejected("/reject", -1);
     checkRejected("/reject-close", -1);
+    checkRejected("/reject-until-close", -1);
     // libcurl 7.x, which Darling has, accepts a body that ends before its
     // declared length; 8.x fails the transfer.
     if (curl_version_info(CURLVERSION_NOW)->version_num < 0x080000)

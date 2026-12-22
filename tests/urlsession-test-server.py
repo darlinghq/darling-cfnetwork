@@ -44,16 +44,22 @@ class Handler(BaseHTTPRequestHandler):
             body += chunk[:-2]
 
     def handle_any(self):
-        if self.path == "/reject-close":  # the response body comes later
+        # The response body comes later, with a length or up to the close. It
+        # says whether any request body arrived, a last chunk included.
+        if self.path in ("/reject-close", "/reject-until-close"):
             self.send_response(413)
-            self.send_header("Content-Length", "8")
+            if self.path == "/reject-close":
+                self.send_header("Content-Length", "8")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.flush()
-            time.sleep(1)
-            self.wfile.write(b"rejected")
-            self.wfile.flush()
-            time.sleep(1)
+            self.connection.settimeout(1)
+            try:
+                received = self.rfile.read1(4096)
+            except TimeoutError:
+                received = b""
+            self.wfile.write(b"complete" if received else b"rejected")
+            self.close_connection = True
             return
         if self.path == "/reject":  # answers without reading the body
             self.reply(413, b"rejected")
