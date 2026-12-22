@@ -352,7 +352,6 @@ static void openConnection(struct _CFURLConnection * connection) {
     }
 
     connection->streamValid = true;
-    connection->valid = true;
     connection->lastScheduleTime = CFAbsoluteTimeGetCurrent();
     CFReadStreamScheduleWithRunLoop(connection->stream, CFRunLoopGetCurrent(), kCFRunLoopCommonModes);
     CFReadStreamOpen(connection->stream);
@@ -1081,25 +1080,38 @@ static void checkTimeoutForConnectionsInQueue() {
 static void updateQueue(void *ctx) {
     checkTimeoutForConnectionsInQueue();
     CFRunLoopRef runLoop = CFRunLoopGetCurrent();
-    OSSpinLockLock(&queue_lock);
+    // Only this thread changes activeConnections. openConnection() is called without queue_lock: a cached
+    // response finishes the connection, which takes the lock, and it calls into the client's cache.
     for (int i = 0; i < NUM_QUEUES; i++) {
         struct _CFURLConnection *connection = (struct _CFURLConnection *)activeConnections[i];
-        if (connection != NULL && !connection->streamValid) {
+        if (connection == NULL) {
+            continue;
+        }
+        // Read once: a later cancel signals managerSource, and the next pass closes the stream and drops the
+        // connection. Dropping it here could free it while the stream that was just opened still points at it.
+        OSSpinLockLock(&queue_lock);
+        Boolean valid = connection->valid;
+        Boolean stopped = !connection->streamValid || !valid;
+        // not after a cancel: the redirected request must not be sent
+        Boolean reopen = valid && connection->replacementStream != NULL;
+        OSSpinLockUnlock(&queue_lock);
+        if (stopped) {
             CFReadStreamClose(connection->stream);
             CFReadStreamUnscheduleFromRunLoop(connection->stream, runLoop, kCFRunLoopCommonModes);
-            if (connection->replacementStream) {
+            if (reopen) {
                 CFRelease(connection->stream);
                 connection->stream = connection->replacementStream;
                 connection->replacementStream = NULL;
                 openConnection(connection);
             }
         }
-        if (connection && !connection->valid) {
-            CFRelease(connection);
+        if (!valid) {
+            OSSpinLockLock(&queue_lock);
             activeConnections[i] = NULL;
+            OSSpinLockUnlock(&queue_lock);
+            CFRelease(connection);
         }
     }
-    OSSpinLockUnlock(&queue_lock);
     while (true) {
         struct _CFURLConnection *connection = (struct _CFURLConnection *)dequeueConnection();
         if (connection != NULL) {
@@ -1115,6 +1127,7 @@ static void updateQueue(void *ctx) {
             }
             OSSpinLockUnlock(&queue_lock);
             if (found >= 0) {
+                connection->valid = true;
                 openConnection(connection);
             } else {
                 requeueConnection(connection);
