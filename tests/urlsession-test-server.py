@@ -29,11 +29,34 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def read_chunked(self):
+        body = b""
+        while True:
+            line = self.rfile.readline()
+            if not line.endswith(b"\r\n"):
+                return None
+            size = int(line.split(b";")[0], 16)
+            chunk = self.rfile.read(size + 2)
+            if len(chunk) != size + 2:
+                return None
+            if size == 0:
+                return body
+            body += chunk[:-2]
+
     def handle_any(self):
         url = urlsplit(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length) if length else b""
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            body = self.read_chunked()
+            if body is None:  # the client gave up on the request
+                self.close_connection = True
+                return
+        else:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else b""
+            if len(body) != length:
+                self.close_connection = True
+                return
 
         if url.path == "/text":
             self.reply(200, b"hello from host\n")

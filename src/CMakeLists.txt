@@ -106,6 +106,7 @@ set(cfnetwork_sources
 	URL/NSHSTSStorage.m
 	URL/NSCFURLSession.m
 	URL/NSURLSessionCurl.m
+	URL/NSURLSessionUploadStream.c
 	URL/NSCFURLSessionWebSocketTask.m
 	URL/NSURLSessionCurlErrors.m
 
