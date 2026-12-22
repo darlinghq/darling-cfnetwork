@@ -328,7 +328,10 @@ static void openConnection(struct _CFURLConnection * connection) {
         return;
     }
     CFDictionaryRef cookiesHeaderFields = NULL;
-    if (CFURLRequestShouldHandleCookes(connection->request)) {
+    // Documented for -[NSMutableURLRequest setHTTPShouldHandleCookies:]: a Cookie header set on the request overrides
+    // the cookies of the store.
+    if (CFURLRequestShouldHandleCookes(connection->request) &&
+        CFURLRequestFirstFieldIndex(connection->request, CFSTR("Cookie"), 0) == kCFNotFound) {
         CFHTTPCookieStorageRef cookieStorage = __CFURLStorageSessionCopyCookieStorageOrDefault(__CFURLRequestGetStorageSession(connection->request));
         cookiesHeaderFields = CFHTTPCookieStorageCopyRequestHeaderFieldsForURL(cookieStorage, CFURLRequestGetURL(connection->request));
         CFRelease(cookieStorage);

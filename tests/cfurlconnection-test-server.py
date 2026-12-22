@@ -14,6 +14,7 @@ Paths:
   /unknown-encoding the plain text with "Content-Encoding: utf-8"
   /identity         the plain text with "Content-Encoding: identity"
   /cookie           Set-Cookie without a Domain attribute
+  /sent-cookie      the Cookie field of the request
 """
 import gzip
 import ssl
@@ -58,6 +59,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/plain":
             self.send_body(b"plain body")
+        elif path == "/sent-cookie":
+            self.send_body(self.headers.get("Cookie", "").encode())
         elif path == "/gzip":
             self.send_body(gzip.compress(TEXT), "gzip", pieces=5)
         elif path == "/deflate":
