@@ -446,7 +446,7 @@ CFIndex CFURLRequestFirstFieldIndex(CFURLRequestRef request, CFStringRef key, CF
 }
 
 CFStringRef CFURLRequestGetHeaderFieldValue(CFURLRequestRef request, CFStringRef key) {
-    CFIndex found = CFArrayGetFirstIndexOfValue(request->_keys, CFRangeMake(0, CFArrayGetCount(request->_keys)), key);
+    CFIndex found = CFURLRequestFirstFieldIndex(request, key, 0);
     if (found != kCFNotFound) {
         return CFArrayGetValueAtIndex(request->_values, found);
     } else {
@@ -614,23 +614,21 @@ Boolean CFURLRequestSetHTTPMethod(CFMutableURLRequestRef request, CFStringRef me
 }
 
 CFIndex CFURLRequestAddValueForHTTPField(CFMutableURLRequestRef request, CFStringRef field, CFStringRef value) {
-    if (request->_mutable == false) {
+    // There is nothing to add; removing a field is -setValue:nil's job.
+    if (request->_mutable == false || value == NULL) {
         return kCFNotFound;
     }
 
     CFIndex idx = CFURLRequestFirstFieldIndex(request, field, 0);
     if (idx != kCFNotFound) {
-        if (value == NULL) {
-            CFArrayRemoveValueAtIndex(request->_keys, idx);
-            CFArrayRemoveValueAtIndex(request->_values, idx);
-        } else {
-            // if the key already exists, append.
-            // the http delimiter is a comma.
-            CFStringRef oldValue = CFArrayGetValueAtIndex(request->_values, idx);
-            CFStringRef newValue = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%@,%@"), oldValue, value);
-            CFArraySetValueAtIndex(request->_values, idx, newValue);
-            CFRelease(newValue);
-        }
+        // if the key already exists, append.
+        // the http delimiter is a comma, except for Cookie (RFC 6265 section 5.4).
+        CFStringRef oldValue = CFArrayGetValueAtIndex(request->_values, idx);
+        CFStringRef format = CFStringCompare(field, CFSTR("Cookie"), kCFCompareCaseInsensitive) == kCFCompareEqualTo
+            ? CFSTR("%@; %@") : CFSTR("%@,%@");
+        CFStringRef newValue = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, format, oldValue, value);
+        CFArraySetValueAtIndex(request->_values, idx, newValue);
+        CFRelease(newValue);
     } else {
         CFArrayAppendValue(request->_keys, field);
         CFArrayAppendValue(request->_values, value);

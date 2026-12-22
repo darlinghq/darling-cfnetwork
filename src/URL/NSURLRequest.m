@@ -534,20 +534,20 @@ static const struct {
 {
     CFMutableURLRequestRef req = (CFMutableURLRequestRef)[self _CFURLRequest];
     CFIndex idx = CFURLRequestFirstFieldIndex(req, (CFStringRef)field, 0);
-    if (value == nil)
+    if (value != nil)
     {
-        if (idx != kCFNotFound)
+        if (idx == kCFNotFound)
         {
-            CFURLRequestRemoveHTTPField(req, idx);
+            CFURLRequestAddValueForHTTPField(req, (CFStringRef)field, (CFStringRef)value);
+            return;
         }
-    }
-    else if (idx != kCFNotFound)
-    {
         CFURLRequestReplaceHTTPField(req, idx, (CFStringRef)value);
+        idx = CFURLRequestFirstFieldIndex(req, (CFStringRef)field, idx + 1);
     }
-    else
+    // setAllHTTPHeaderFields: can store names that differ only in case.
+    while (idx != kCFNotFound && CFURLRequestRemoveHTTPField(req, idx))
     {
-        CFURLRequestAddValueForHTTPField(req, (CFStringRef)field, (CFStringRef)value);
+        idx = CFURLRequestFirstFieldIndex(req, (CFStringRef)field, idx);
     }
 }
 
