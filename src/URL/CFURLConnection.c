@@ -66,7 +66,6 @@ static CFRunLoopRef managerLoop = NULL;
 static int s_managerLoopWokeUp;
 
 static void *CFURLConnectionManager(void *ctx);
-static int standardizePath(UniChar *base, int baseLength, const UniChar *redirect, int redirectLength);
 static void setProxy(CFReadStreamRef stream);
 static void unscheduleFromRunLoops(struct _CFURLConnection *connection);
 static void broadcastConnectionState(struct _CFURLConnection *connection, Boolean invalidateConnection);
@@ -605,49 +604,18 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                         else {
                             CFURLRequestRef originalRequest = connection->request;
 
-                            CFURLRef redirectURL = CFURLCreateWithString(kCFAllocatorDefault, redirect_location, NULL);
-                            if (CFURLGetByteRangeForComponent(redirectURL, kCFURLComponentNetLocation, NULL).location == kCFNotFound) {
-                                // redirect_location is a path not the full url
-                                CFRange pathRange = CFURLGetByteRangeForComponent(finalUrl, kCFURLComponentPath, NULL);
-                                if (pathRange.location != kCFNotFound) {
-                                    CFRelease(redirectURL);
-                                    CFStringRef basePath = CFURLCopyPath(finalUrl);
-                                    CFStringRef finalUrlStr = CFURLGetString(finalUrl);
-
-                                    int basePathBufferSize = CFStringGetLength(basePath) * sizeof(UniChar) + CFStringGetLength(redirect_location) * sizeof(UniChar);
-                                    int redirectBufferSize = CFStringGetLength(redirect_location) * sizeof(UniChar);
-                                    UniChar *baseBuffer = malloc(basePathBufferSize);
-                                    UniChar *redirectBuffer = malloc(redirectBufferSize);
-
-                                    CFRange basePathRange;
-                                    basePathRange.location = 0;
-                                    basePathRange.length = CFStringGetLength(basePath);
-                                    CFStringGetCharacters(basePath, basePathRange, baseBuffer);
-
-                                    CFRange redirectLocationRange;
-                                    redirectLocationRange.location = 0;
-                                    redirectLocationRange.length = CFStringGetLength(redirect_location);
-                                    CFStringGetCharacters(redirect_location, redirectLocationRange, redirectBuffer);
-
-                                    int newPathLength = standardizePath(baseBuffer, basePathRange.length, redirectBuffer, redirectLocationRange.length);
-
-                                    CFRange range;
-                                    range.location = 0;
-                                    range.length = pathRange.location;
-
-                                    CFStringRef baseURLStr = CFStringCreateWithSubstring(kCFAllocatorDefault, finalUrlStr, range);
-                                    CFMutableStringRef newURL = CFStringCreateMutable(kCFAllocatorDefault, basePathBufferSize + CFStringGetLength(baseURLStr));
-                                    CFStringAppend(newURL, baseURLStr);
-                                    CFStringAppendCharacters(newURL, baseBuffer, newPathLength);
-                                    redirectURL = CFURLCreateWithString(kCFAllocatorDefault, newURL, NULL);
-
-                                    CFRelease(newURL);
-                                    CFRelease(baseURLStr);
-                                    CFRelease(basePath);
-                                    free(baseBuffer);
-                                    free(redirectBuffer);
-                                }
+                            CFURLRef relativeURL = CFURLCreateWithString(kCFAllocatorDefault, redirect_location, finalUrl);
+                            if (relativeURL == NULL) {
+                                CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, kCFURLErrorRedirectToNonExistentLocation, NULL);
+                                connectionFailed(connection, error);
+                                CFRelease(error);
+                                CFRelease(response);
+                                CFRelease(finalUrl);
+                                CFRelease(message);
+                                return;
                             }
+                            CFURLRef redirectURL = CFURLCopyAbsoluteURL(relativeURL);
+                            CFRelease(relativeURL);
 
                             CFMutableURLRequestRef redirectRequest = (CFMutableURLRequestRef)CFURLRequestCreate(kCFAllocatorDefault, redirectURL, CFURLRequestGetCachePolicy(originalRequest), CFURLRequestGetTimeout(originalRequest));
                             CFRelease(connection->request);
@@ -1331,62 +1299,6 @@ void CFURLConnectionSendAsynchronousRequest(CFURLRequestRef request, void (^hand
     });
 }
 #endif /* __BLOCKS__ */
-
-static int standardizePath(UniChar *base, int baseLength, const UniChar *redirect, int redirectLength)
-{
-    if (redirectLength == 0) {
-        return 0;
-    } else if ((redirect)[0] == '/') {
-        // The redirect path is absolute path eg(/foo/bar, /bar). Use the redirect path directly.
-        memcpy(base, redirect, redirectLength * sizeof(UniChar));
-        return redirectLength;
-    } else {
-        // The redirect path is relative path eg(../foo/bar, ./bar).
-        int baseLastSlashIndex = 0;
-
-        for (int i = baseLength - 1; i >= 0; i--) {
-            if ((base)[i] == '/') {
-                baseLastSlashIndex = i;
-                break;
-            }
-        }
-
-        int lastHead = 0;
-        int i = 1;
-        int resultLength = baseLength;
-        for (; i < redirectLength; i++) {
-            if ((redirect)[i] == '/') {
-                if (i - lastHead == 1 && redirect[lastHead] == '.') {
-                    // Do nothing, because . is the current component.
-                } else if (i - lastHead == 2 && redirect[lastHead] == '.' && redirect[lastHead + 1] == '.') {
-                    // The component is .. Move the base path to the last component.
-                    int j = baseLastSlashIndex - 1;
-                    for (; j >= 0; j--) {
-                        if (base[j] == '/') {
-                            baseLastSlashIndex = j;
-                            break;
-                        }
-                    }
-                    if (j == -1) {
-                        resultLength = 0;
-                        baseLastSlashIndex = 0;
-                    }
-                } else {
-                    // Append the component to the base path.
-                    memcpy(base + baseLastSlashIndex + 1, redirect + lastHead, (i - lastHead + 1) * sizeof(UniChar));
-                    baseLastSlashIndex += i - lastHead + 1;
-                    resultLength = baseLastSlashIndex + 1 + i - lastHead + 1;
-                }
-                lastHead = i + 1;
-            }
-        }
-        if (i != redirectLength + 1) {
-            memcpy(base + baseLastSlashIndex + 1, redirect + lastHead, (i - lastHead) * sizeof(UniChar));
-            resultLength = baseLastSlashIndex + 1 + i - lastHead;
-        }
-        return resultLength;
-    }
-}
 
 static void setProxy(CFReadStreamRef stream) {
     if (!stream) {
