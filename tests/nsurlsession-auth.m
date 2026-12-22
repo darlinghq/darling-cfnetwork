@@ -20,8 +20,11 @@ typedef void (^Answer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *);
 @interface Delegate : NSObject <NSURLSessionDataDelegate>
 {
 @public
-    void (^_challenge)(NSURLAuthenticationChallenge *, Answer);
+    void (^_challenge)(id, NSURLAuthenticationChallenge *, Answer);
     NSInteger _asked;
+    NSInteger _streams;
+    NSInteger _streamLimit; // later requests for a stream get none
+    NSURLSessionTask *_task;
     NSInteger _status;
     NSMutableData *_body;
     NSError *_error;
@@ -33,7 +36,8 @@ typedef void (^Answer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *);
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(Answer)answer
 {
     _asked++;
-    _challenge(challenge, answer);
+    _task = task;
+    _challenge(self, challenge, answer);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data
 {
@@ -47,7 +51,10 @@ typedef void (^Answer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *);
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task needNewBodyStream:(void (^)(NSInputStream *))handler
 {
-    handler([NSInputStream inputStreamWithData:[@"streamed" dataUsingEncoding:NSUTF8StringEncoding]]);
+    if (_streamLimit != 0 && _streams++ >= _streamLimit)
+        handler(nil);
+    else
+        handler([NSInputStream inputStreamWithData:[@"streamed" dataUsingEncoding:NSUTF8StringEncoding]]);
 }
 @end
 
@@ -63,10 +70,11 @@ static NSURLCredential *credential(NSString *password)
     return [NSURLCredential credentialWithUser:@"user" password:password persistence:NSURLCredentialPersistenceNone];
 }
 
-static Delegate *run(NSURLRequest *request, BOOL upload, void (^challenge)(NSURLAuthenticationChallenge *, Answer))
+static Delegate *run(NSURLRequest *request, BOOL upload, NSInteger streams, void (^challenge)(Delegate *, NSURLAuthenticationChallenge *, Answer))
 {
     Delegate *delegate = [[[Delegate alloc] init] autorelease];
     delegate->_challenge = [challenge copy];
+    delegate->_streamLimit = streams;
     delegate->_body = [[NSMutableData alloc] init];
     delegate->_done = dispatch_semaphore_create(0);
     NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:delegate delegateQueue:nil];
@@ -93,7 +101,7 @@ int main(int argc, char **argv)
         for (NSString *scheme in @[ @"basic", @"digest" ])
         {
             NSURLRequest *request = [NSURLRequest requestWithURL:urlFor(port, [NSString stringWithFormat:@"/auth?scheme=%@", scheme])];
-            Delegate *result = run(request, NO, ^(NSURLAuthenticationChallenge *challenge, Answer answer) {
+            Delegate *result = run(request, NO, 0, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
                 NSURLProtectionSpace *space = challenge.protectionSpace;
                 expect([space.realm isEqualToString:@"test"] && [space.host isEqualToString:@"127.0.0.1"] && space.port == port &&
                     [space.protocol isEqualToString:NSURLProtectionSpaceHTTP], @"protection space");
@@ -109,7 +117,7 @@ int main(int argc, char **argv)
 
             NSMutableURLRequest *post = [[request mutableCopy] autorelease];
             post.HTTPMethod = @"POST";
-            result = run(post, YES, ^(NSURLAuthenticationChallenge *challenge, Answer answer) {
+            result = run(post, YES, 0, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
                 answer(NSURLSessionAuthChallengeUseCredential, credential(@"secret"));
             });
             expect(result->_status == 200 && [bodyOf(result) isEqualToString:@"authenticated streamed"], [scheme stringByAppendingString:@": a streamed body is sent again"]);
@@ -120,19 +128,42 @@ int main(int argc, char **argv)
         for (int i = 0; i < 3; i++)
         {
             NSURLSessionAuthChallengeDisposition disposition = declining[i];
-            Delegate *result = run(request, NO, ^(NSURLAuthenticationChallenge *challenge, Answer answer) {
+            Delegate *result = run(request, NO, 0, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
                 answer(disposition, nil);
             });
             expect(result->_asked == 1 && result->_status == 401 && result->_error == nil && [bodyOf(result) isEqualToString:@"denied"],
                 [NSString stringWithFormat:@"disposition %d without a credential delivers the 401", (int)disposition]);
         }
-        Delegate *result = run(request, NO, ^(NSURLAuthenticationChallenge *challenge, Answer answer) {
+        Delegate *result = run(request, NO, 0, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
             answer(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
         });
         expect(result->_error.code == NSURLErrorCancelled, @"cancel");
 
+        result = run(request, NO, 0, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
+            [d->_task cancel];
+            answer(NSURLSessionAuthChallengeUseCredential, credential(@"secret"));
+        });
+        expect(result->_asked == 1 && result->_error.code == NSURLErrorCancelled, @"the task is cancelled during a challenge");
+
+        NSMutableURLRequest *once = [[request mutableCopy] autorelease];
+        once.HTTPMethod = @"POST";
+        result = run(once, YES, 1, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
+            answer(NSURLSessionAuthChallengeUseCredential, credential(@"secret"));
+        });
+        expect(result->_error.code == NSURLErrorRequestBodyStreamExhausted, @"no new stream to send the body again");
+
+        for (NSString *charset in @[ @"utf-8", @"latin-1" ])
+        {
+            NSString *path = [NSString stringWithFormat:@"/auth?realm=caf%%C3%%A9&charset=%@", charset];
+            result = run([NSURLRequest requestWithURL:urlFor(port, path)], NO, 0, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
+                expect([challenge.protectionSpace.realm isEqualToString:@"caf\u00e9"], [@"a realm sent as " stringByAppendingString:charset]);
+                answer(NSURLSessionAuthChallengeUseCredential, credential(@"secret"));
+            });
+            expect(result->_asked == 1 && result->_status == 200, @"it is answered");
+        }
+
         NSString *away = [NSString stringWithFormat:@"/auth?to=http://127.0.0.1:%d/echo", otherPort];
-        result = run([NSURLRequest requestWithURL:urlFor(port, away)], NO, ^(NSURLAuthenticationChallenge *challenge, Answer answer) {
+        result = run([NSURLRequest requestWithURL:urlFor(port, away)], NO, 0, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
             answer(NSURLSessionAuthChallengeUseCredential, credential(@"secret"));
         });
         expect(result->_status == 200 && [bodyOf(result) rangeOfString:@"authorization"].location == NSNotFound,

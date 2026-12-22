@@ -203,6 +203,7 @@ int main(int argc, char **argv)
 
     int expected = 1;
     EXPECT(!_NSURLSessionAuthIsDigestRound(&expected, 200) && expected, "not a challenge");
+    EXPECT(!_NSURLSessionAuthIsDigestRound(&expected, 407) && expected, "a proxy challenge");
     EXPECT(_NSURLSessionAuthIsDigestRound(&expected, 401) && !expected, "the first 401");
     EXPECT(!_NSURLSessionAuthIsDigestRound(&expected, 401), "the second is the answer");
 
