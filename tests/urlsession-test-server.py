@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Host-side HTTP(S) server for the NSURLSession guest tests.
 
-usage: urlsession-test-server.py PORT [CERTFILE KEYFILE]
-Binds 127.0.0.1 only. With a certificate and key it serves HTTPS.
+usage: urlsession-test-server.py PORT [CERTFILE KEYFILE [TLSVERSION]]
+Binds 127.0.0.1 only. With a certificate and key it serves HTTPS, with TLSVERSION
+(1.2 or 1.3) that version only.
 """
 import json
 import ssl
@@ -125,9 +126,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
-    if len(sys.argv) == 4:
+    if len(sys.argv) >= 4:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(sys.argv[2], sys.argv[3])
+        if len(sys.argv) == 5:
+            version = {"1.2": ssl.TLSVersion.TLSv1_2, "1.3": ssl.TLSVersion.TLSv1_3}[sys.argv[4]]
+            context.minimum_version = context.maximum_version = version
         server.socket = context.wrap_socket(server.socket, server_side=True)
     server.serve_forever()
 

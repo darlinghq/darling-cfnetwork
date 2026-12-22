@@ -1031,6 +1031,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     if (_finished)
         return;
     NSURL *url = [request URL];
+    NSString *scheme = [[url scheme] lowercaseString];
     NSURLSessionConfiguration *configuration = [self _configuration];
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (_resourceDeadline == 0 && [configuration timeoutIntervalForResource] > 0)
@@ -1068,13 +1069,17 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
     // libcurl's TLS backend decides server trust, using libcurl's CA bundle
     // (/etc/ssl/cert.pem) as the only anchors; SecTrust, the keychain and
-    // its trust settings are not consulted. Verification is libcurl's
-    // default, and is set here too so that it stays on. A server that fails
-    // it ends the task with NSURLErrorServerCertificateUntrusted. Without a
+    // its trust settings are not consulted. A server that fails verification
+    // ends the task with NSURLErrorServerCertificateUntrusted. Without a
     // SecTrustRef for the connection, delegates are not offered
     // NSURLAuthenticationMethodServerTrust challenges.
-    curl->easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl->easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (_NSURLSessionTLSConfigure(easy, curl->easy_setopt, curl->easy_getinfo, _NSURLSessionTLSVersionsOfConfiguration(configuration)) != CURLE_OK &&
+        [scheme isEqualToString:@"https"])
+    {
+        [self _releaseEasy];
+        [self _finishWithError:[self _errorWithCode:NSURLErrorSecureConnectionFailed description:@"unsupported TLS version"]];
+        return;
+    }
 
     NSString *method = [[request HTTPMethod] uppercaseString];
     NSData *body = _sendsStream ? nil : (_taskBody != nil ? _taskBody : [request HTTPBody]);
@@ -1576,7 +1581,10 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     }
     if (code != CURLE_OK)
     {
-        [self _finishWithError:[self _errorWithCode:_NSURLSessionErrorCodeForCurl(code, verifyResult) description:message]];
+        NSInteger errorCode = _NSURLSessionErrorCodeForCurl(code, verifyResult);
+        if (_NSURLSessionTLSIsRefusal(code, _NSURLSessionTLSVersionsOfConfiguration([self _configuration])))
+            errorCode = NSURLErrorSecureConnectionFailed;
+        [self _finishWithError:[self _errorWithCode:errorCode description:message]];
         return;
     }
     if (_redirectRequest != nil)

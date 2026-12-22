@@ -1,6 +1,7 @@
 #import <os/object.h>
 #import <Foundation/NSURLSession.h>
 #import <dispatch/dispatch.h>
+#import "NSURLSessionTLS.h"
 #import "NSURLSessionUploadStream.h"
 
 @class _NSHSTSStorage, NSHTTPCookieStorage, NSURLSessionTaskMetrics, NSOperationQueue, NSString, NSData, NSSet, NSDictionary, NSMutableSet, NSMutableData, NSMutableArray, NSLock, NSHTTPURLResponse;
@@ -260,6 +261,9 @@ __attribute__((visibility("hidden")))
 - (id)_initWithSession:(__NSCFURLSession *)session request:(NSURLRequest *)request protocols:(NSArray *)protocols identifier:(NSUInteger)identifier;
 
 @end
+
+// The TLS versions the configuration sets, for _NSURLSessionTLSConfigure.
+__attribute__((visibility("hidden"))) _NSURLSessionTLSVersions _NSURLSessionTLSVersionsOfConfiguration(NSURLSessionConfiguration *configuration);
 
 // The User-Agent of requests that do not set one.
 __attribute__((visibility("hidden"))) NSString *_NSURLSessionDefaultUserAgent(void);
