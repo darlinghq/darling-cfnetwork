@@ -1727,10 +1727,9 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     NSMutableArray *spaces = [NSMutableArray array];
     for (size_t i = 0; i < count; i++)
     {
-        // UTF-8, as RFC 7617 has it; a realm that is not valid UTF-8 is Latin-1.
-        NSString *realm = [NSString stringWithCString:challenges[i].realm encoding:NSUTF8StringEncoding];
-        if (realm == nil)
-            realm = [NSString stringWithCString:challenges[i].realm encoding:NSISOLatin1StringEncoding];
+        // QUIRK: the realm's bytes are read as Latin-1, also when the server sent UTF-8. Black-box observation on
+        // macOS 10.14.4 and 26.7.3 (tier 2). Test: tests/nsurlsession-auth.m
+        NSString *realm = [NSString stringWithCString:challenges[i].realm encoding:NSISOLatin1StringEncoding];
         NSURLProtectionSpace *space = [[[NSURLProtectionSpace alloc] initWithHost:[url host] port:effectivePort(url) protocol:protocol realm:realm
             authenticationMethod:challenges[i].method == _NSURLSessionAuthDigest ? NSURLAuthenticationMethodHTTPDigest : NSURLAuthenticationMethodHTTPBasic] autorelease];
         [spaces addObject:space];
