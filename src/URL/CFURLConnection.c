@@ -1042,7 +1042,8 @@ void CFURLConnectionScheduleWithRunLoop(CFURLConnectionRef conn, CFRunLoopRef ru
         connection->source = CFRunLoopSourceCreate(NULL, 0, &context);
         if (connection->runLoop != NULL)
             CFRelease(connection->runLoop);
-        connection->runLoop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
+        // The run loop the source goes into, which need not be the caller's: it is the one woken when events arrive.
+        connection->runLoop = (CFRunLoopRef)CFRetain(runLoop);
         if (connection->modes == NULL)
             connection->modes = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
         createdSource = true;
