@@ -8,6 +8,7 @@
 #import <Foundation/NSURLSession.h>
 #import <Foundation/NSHTTPCookieStorage.h>
 #import <Foundation/NSURLCache.h>
+#import <Foundation/NSURLCredentialStorage.h>
 #import "NSCFURLSession.h"
 #import "CFNSURLConnection.h"
 #import "NSHSTSStorage.h"
@@ -271,7 +272,7 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 + (NSURLSessionConfiguration *)defaultSessionConfiguration
 {
     __NSCFURLSessionConfiguration *configuration = [[__NSCFURLSessionConfiguration alloc] init];
-    // URLCredentialStorage stays nil: Darling's NSURLCredentialStorage has no shared store.
+    [configuration setURLCredentialStorage:[NSURLCredentialStorage sharedCredentialStorage]];
     [configuration setHTTPCookieStorage:[NSHTTPCookieStorage sharedHTTPCookieStorage]];
     [configuration setURLCache:[NSURLCache sharedURLCache]];
     configuration->_hstsStorage = [[_NSHSTSStorage alloc] initPersistentStoreWithURL:[self _defaultHSTSStorageURL]];
@@ -299,6 +300,30 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 }
 
 @end
+
+static uint16_t versionOfSSLProtocol(SSLProtocol protocol)
+{
+    switch (protocol)
+    {
+        case kSSLProtocolUnknown:
+        case kSSLProtocolAll:
+            return _NSURLSessionTLSUnset;
+        case kSSLProtocol2:
+        case kSSLProtocol3:
+            return 0x0300; // older than every TLS version
+        case kTLSProtocol1:
+            return 0x0301;
+        case kTLSProtocol11:
+            return 0x0302;
+        case kTLSProtocol12:
+            return 0x0303;
+        case kTLSProtocol13:
+        case kTLSProtocolMaxSupported:
+            return 0x0304;
+        default:
+            return _NSURLSessionTLSUnsupported;
+    }
+}
 
 @implementation __NSCFURLSessionConfiguration
 
@@ -334,6 +359,30 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 @synthesize TLSMinimumSupportedProtocolVersion = _TLSMinimumSupportedProtocolVersion;
 @synthesize TLSMaximumSupportedProtocolVersion = _TLSMaximumSupportedProtocolVersion;
 
+// The ivars are zero until the application sets a version: the transport tells
+// a version it was given from the documented default, which it does not apply.
+- (tls_protocol_version_t)TLSMinimumSupportedProtocolVersion
+{
+    return _TLSMinimumSupportedProtocolVersion != 0 ? _TLSMinimumSupportedProtocolVersion : 0x0303; // tls_protocol_version_TLSv12
+}
+
+- (tls_protocol_version_t)TLSMaximumSupportedProtocolVersion
+{
+    return _TLSMaximumSupportedProtocolVersion != 0 ? _TLSMaximumSupportedProtocolVersion : 0x0304; // tls_protocol_version_TLSv13
+}
+
+// Inside the class, for its ivars.
+_NSURLSessionTLSVersions _NSURLSessionTLSVersionsOfConfiguration(NSURLSessionConfiguration *configuration)
+{
+    __NSCFURLSessionConfiguration *own = (__NSCFURLSessionConfiguration *)configuration;
+    return (_NSURLSessionTLSVersions){
+        .minimum = own->_TLSMinimumSupportedProtocolVersion,
+        .legacyMinimum = versionOfSSLProtocol(own->_TLSMinimumSupportedProtocol),
+        .maximum = own->_TLSMaximumSupportedProtocolVersion,
+        .legacyMaximum = versionOfSSLProtocol(own->_TLSMaximumSupportedProtocol),
+    };
+}
+
 - (id)init
 {
     self = [super init];
@@ -349,8 +398,6 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
         _HTTPMaximumConnectionsPerHost = kDefaultMaximumConnectionsPerHost;
         _allowsExpensiveNetworkAccess = YES;
         _allowsConstrainedNetworkAccess = YES;
-        _TLSMinimumSupportedProtocolVersion = 0x0303; // tls_protocol_version_TLSv12
-        _TLSMaximumSupportedProtocolVersion = 0x0304; // tls_protocol_version_TLSv13
         // as on macOS 26.7.3 (test: tests/nsurlsessionconfiguration-spi.m)
         _connectionCacheNumPriorityLevels = 4;
         _connectionCacheMinimumFastLanePriority = 1;

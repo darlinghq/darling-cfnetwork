@@ -17,6 +17,10 @@
 #import <CFNetwork/CFNSURLConnection.h>
 
 #import <Foundation/NSArray.h>
+#import <Foundation/NSURLAuthenticationChallenge.h>
+#import <Foundation/NSURLCredential.h>
+#import <Foundation/NSURLCredentialStorage.h>
+#import <Foundation/NSURLProtectionSpace.h>
 #import <Foundation/NSBundle.h>
 #import <Foundation/NSCharacterSet.h>
 #import <Foundation/NSData.h>
@@ -109,6 +113,9 @@ static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStrea
 - (void)_sendRequest:(NSURLRequest *)request withBodyStream:(NSInputStream *)stream;
 - (void)_resumeBodyLater;
 - (void)_resumeBodyOfTransfer:(void *)easy;
+- (void)_redirectDecided:(NSURLRequest *)request response:(NSHTTPURLResponse *)response;
+- (void)_offerChallenge:(NSArray *)spaces index:(NSUInteger)index response:(NSHTTPURLResponse *)response;
+- (void)_expireChallenge:(NSUInteger)serial;
 @end
 
 @implementation __NSCFURLSession
@@ -591,6 +598,17 @@ static NSInteger effectivePort(NSURL *url)
     return [[[url scheme] lowercaseString] isEqualToString:@"https"] ? 443 : 80;
 }
 
+static _NSURLSessionAuthOrigin originOfURL(NSURL *url)
+{
+    return (_NSURLSessionAuthOrigin){ [[url scheme] UTF8String], [[url host] UTF8String], effectivePort(url) };
+}
+
+// The bytes of the field, which the header lines were read from as Latin-1.
+static const char *challengeField(NSHTTPURLResponse *response)
+{
+    return [[response valueForHTTPHeaderField:@"WWW-Authenticate"] cStringUsingEncoding:NSISOLatin1StringEncoding];
+}
+
 static BOOL isSameOrigin(NSURL *a, NSURL *b)
 {
     if ([a host] == nil || [b host] == nil)
@@ -650,6 +668,8 @@ static BOOL isSameOrigin(NSURL *a, NSURL *b)
     [_redirectBody release];
     [_redirectRequest release];
     [_redirectResponse release];
+    [_credential release];
+    [_credentialURL release];
     [_taskBody release];
     [_taskBodyError release];
     [_bodyStream release];
@@ -909,6 +929,9 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
             NSString *lowercase = [name lowercaseString];
             if ([lowercaseNames containsObject:lowercase])
                 continue;
+            // The delegate's credential takes the place of the request's.
+            if (_sentCredential && [lowercase isEqualToString:@"authorization"])
+                continue;
             // libcurl frames a stream body itself.
             if (_sendsStream && ([lowercase isEqualToString:@"content-length"] || [lowercase isEqualToString:@"transfer-encoding"]))
                 continue;
@@ -1031,6 +1054,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     if (_finished)
         return;
     NSURL *url = [request URL];
+    NSString *scheme = [[url scheme] lowercaseString];
     NSURLSessionConfiguration *configuration = [self _configuration];
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (_resourceDeadline == 0 && [configuration timeoutIntervalForResource] > 0)
@@ -1068,13 +1092,17 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
     // libcurl's TLS backend decides server trust, using libcurl's CA bundle
     // (/etc/ssl/cert.pem) as the only anchors; SecTrust, the keychain and
-    // its trust settings are not consulted. Verification is libcurl's
-    // default, and is set here too so that it stays on. A server that fails
-    // it ends the task with NSURLErrorServerCertificateUntrusted. Without a
+    // its trust settings are not consulted. A server that fails verification
+    // ends the task with NSURLErrorServerCertificateUntrusted. Without a
     // SecTrustRef for the connection, delegates are not offered
     // NSURLAuthenticationMethodServerTrust challenges.
-    curl->easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl->easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (_NSURLSessionTLSConfigure(easy, curl->easy_setopt, curl->easy_getinfo, _NSURLSessionTLSVersionsOfConfiguration(configuration)) != CURLE_OK &&
+        [scheme isEqualToString:@"https"])
+    {
+        [self _releaseEasy];
+        [self _finishWithError:[self _errorWithCode:NSURLErrorSecureConnectionFailed description:@"unsupported TLS version"]];
+        return;
+    }
 
     NSString *method = [[request HTTPMethod] uppercaseString];
     NSData *body = _sendsStream ? nil : (_taskBody != nil ? _taskBody : [request HTTPBody]);
@@ -1129,6 +1157,10 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         // -1 is NSURLSessionTransferSizeUnknown.
         _countOfBytesExpectedToSend = bodyLength;
     }
+
+    _sentCredential = _credential != nil && _NSURLSessionAuthApply(easy, curl->easy_setopt, _credentialMethod,
+        [[_credential user] UTF8String], [[_credential password] UTF8String], originOfURL(_credentialURL), originOfURL(url));
+    _expectsDigestChallenge = _sentCredential && _credentialMethod == _NSURLSessionAuthDigest;
 
     _headerList = [self _headerListForRequest:request cookieHeader:cookieHeader];
     if (bodyHeader != NULL)
@@ -1270,6 +1302,14 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         _pendingHTTPVersion = [[parts objectAtIndex:0] copy];
         _pendingStatusCode = [[parts objectAtIndex:1] integerValue];
         [_pendingHeaderLines removeAllObjects];
+        // libcurl answered a held 401 itself.
+        if (_redirectRequest == nil && [_redirectResponse statusCode] == 401)
+        {
+            [_redirectResponse release];
+            _redirectResponse = nil;
+            [_redirectBody release];
+            _redirectBody = nil;
+        }
         return;
     }
     // Trailers after a chunked body arrive with no status line before them.
@@ -1371,7 +1411,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     _pendingStatusCode = 0;
     [_pendingHeaderLines removeAllObjects];
 
-    if (_sendsStream)
+    // The body still follows libcurl's first Digest round.
+    if (!_NSURLSessionAuthIsDigestRound(&_expectsDigestChallenge, [response statusCode]) && _sendsStream)
     {
         _NSURLSessionUploadResponseArrived(&_upload, [response statusCode]);
         // A waiting upload is being polled already.
@@ -1390,6 +1431,16 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         // Kept in case the delegate declines the redirect.
         if ([_session _delegateForTask:self respondingTo:@selector(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:)] != nil)
             _redirectBody = [[NSMutableData alloc] init];
+        return;
+    }
+    // A 401 is held until the transfer ends, to ask the delegate then.
+    _NSURLSessionAuthChallenge challenge;
+    if ([response statusCode] == 401 &&
+        [_session _delegateForTask:self respondingTo:@selector(URLSession:task:didReceiveChallenge:completionHandler:)] != nil &&
+        _NSURLSessionAuthParse(challengeField(response), &challenge, 1) != 0)
+    {
+        _redirectResponse = [response retain];
+        _redirectBody = [[NSMutableData alloc] init];
         return;
     }
     [self _deliverResponse:response];
@@ -1496,7 +1547,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
 - (size_t)_receivedBody:(const char *)bytes length:(size_t)length
 {
-    if (_redirectRequest != nil)
+    if (_redirectResponse != nil)
     {
         [_redirectBody appendBytes:bytes length:length];
         return length;
@@ -1576,7 +1627,10 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     }
     if (code != CURLE_OK)
     {
-        [self _finishWithError:[self _errorWithCode:_NSURLSessionErrorCodeForCurl(code, verifyResult) description:message]];
+        NSInteger errorCode = _NSURLSessionErrorCodeForCurl(code, verifyResult);
+        if (_NSURLSessionTLSIsRefusal(code, _NSURLSessionTLSVersionsOfConfiguration([self _configuration])))
+            errorCode = NSURLErrorSecureConnectionFailed;
+        [self _finishWithError:[self _errorWithCode:errorCode description:message]];
         return;
     }
     if (_redirectRequest != nil)
@@ -1584,9 +1638,14 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         [self _followRedirect];
         return;
     }
+    if (_redirectResponse != nil)
+    {
+        [self _askForCredential];
+        return;
+    }
     if (_redirectBody != nil)
     {
-        // The body of a redirect the delegate declined.
+        // The body of a redirect or challenge the delegate declined.
         NSData *body = [_redirectBody autorelease];
         _redirectBody = nil;
         [self _deliverData:body];
@@ -1651,6 +1710,104 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return;
     }
     [self _transferDoneWithCode:CURLE_OK];
+}
+
+// Offers the challenges of the held 401 to the delegate, one at a time.
+- (void)_askForCredential
+{
+    NSHTTPURLResponse *response = [_redirectResponse autorelease];
+    _redirectResponse = nil;
+    if (_sentCredential)
+        _authFailureCount++;
+
+    _NSURLSessionAuthChallenge challenges[8];
+    size_t count = _NSURLSessionAuthParse(challengeField(response), challenges, 8);
+    NSURL *url = [_currentRequest URL];
+    NSString *protocol = [[url scheme] caseInsensitiveCompare:@"https"] == NSOrderedSame ? NSURLProtectionSpaceHTTPS : NSURLProtectionSpaceHTTP;
+    NSMutableArray *spaces = [NSMutableArray array];
+    for (size_t i = 0; i < count; i++)
+    {
+        // Bytes above ASCII in a field value are ISO-8859-1 (RFC 7230 3.2.4), and macOS 10.14.4 and 26.7.3 read a
+        // realm so also when the server sent UTF-8 (black-box observation). Test: tests/nsurlsession-auth.m
+        NSString *realm = [NSString stringWithCString:challenges[i].realm encoding:NSISOLatin1StringEncoding];
+        NSURLProtectionSpace *space = [[[NSURLProtectionSpace alloc] initWithHost:[url host] port:effectivePort(url) protocol:protocol realm:realm
+            authenticationMethod:challenges[i].method == _NSURLSessionAuthDigest ? NSURLAuthenticationMethodHTTPDigest : NSURLAuthenticationMethodHTTPBasic] autorelease];
+        [spaces addObject:space];
+    }
+    [self _offerChallenge:spaces index:0 response:response];
+}
+
+- (void)_offerChallenge:(NSArray *)spaces index:(NSUInteger)index response:(NSHTTPURLResponse *)response
+{
+    id delegate = [_session _delegateForTask:self respondingTo:@selector(URLSession:task:didReceiveChallenge:completionHandler:)];
+    if (delegate == nil || index >= [spaces count])
+    {
+        // As without a delegate: the 401 is the response.
+        [self _redirectDecided:nil response:response];
+        return;
+    }
+    NSURLProtectionSpace *space = [spaces objectAtIndex:index];
+    NSURLCredential *proposed = [[[self _configuration] URLCredentialStorage] defaultCredentialForProtectionSpace:space];
+    NSURLAuthenticationChallenge *challenge = [[[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:space
+        proposedCredential:proposed previousFailureCount:_authFailureCount failureResponse:response error:nil sender:nil] autorelease];
+    NSURL *url = [_currentRequest URL];
+    NSUInteger serial = ++_challengeSerial;
+    [self _expireChallenge:serial];
+    if (_finished)
+        return;
+    [_session _addDelegateBlock:^{
+        [delegate URLSession:_session task:self didReceiveChallenge:challenge completionHandler:^(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *credential) {
+            NSURLCredential *chosen = [credential retain];
+            _NSURLSessionCurlPerform(^{
+                if (serial == _challengeSerial && !_finished)
+                {
+                    _challengeSerial++;
+                    if (disposition == NSURLSessionAuthChallengeCancelAuthenticationChallenge)
+                    {
+                        [self _finishWithError:[self _errorWithCode:NSURLErrorCancelled description:@"cancelled"]];
+                    }
+                    else if (disposition == NSURLSessionAuthChallengeRejectProtectionSpace)
+                    {
+                        [self _offerChallenge:spaces index:index + 1 response:response];
+                    }
+                    else if (disposition == NSURLSessionAuthChallengeUseCredential &&
+                        _NSURLSessionAuthUsable([[space authenticationMethod] isEqualToString:NSURLAuthenticationMethodHTTPDigest] ? _NSURLSessionAuthDigest : _NSURLSessionAuthBasic,
+                            [[chosen user] UTF8String], [[chosen password] UTF8String]))
+                    {
+                        [_credential release];
+                        _credential = [chosen retain];
+                        [_credentialURL release];
+                        _credentialURL = [url retain];
+                        _credentialMethod = [[space authenticationMethod] isEqualToString:NSURLAuthenticationMethodHTTPDigest] ? _NSURLSessionAuthDigest : _NSURLSessionAuthBasic;
+                        // Sends the request again, a body stream anew.
+                        [self _redirectDecided:_currentRequest response:response];
+                    }
+                    else
+                    {
+                        [self _redirectDecided:nil response:response];
+                    }
+                }
+                [chosen release];
+            });
+        }];
+    }];
+}
+
+// The resource timeout also bounds the wait for the delegate.
+- (void)_expireChallenge:(NSUInteger)serial
+{
+    if (_finished || serial != _challengeSerial || _resourceDeadline == 0)
+        return;
+    if (CFAbsoluteTimeGetCurrent() >= _resourceDeadline)
+    {
+        [self _finishWithError:[self _errorWithCode:NSURLErrorTimedOut description:@"The resource timeout expired"]];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        _NSURLSessionCurlPerform(^{
+            [self _expireChallenge:serial];
+        });
+    });
 }
 
 // May run on any thread when no transfer was ever started.

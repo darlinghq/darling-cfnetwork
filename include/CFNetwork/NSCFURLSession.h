@@ -1,9 +1,11 @@
 #import <os/object.h>
 #import <Foundation/NSURLSession.h>
 #import <dispatch/dispatch.h>
+#import "NSURLSessionHTTPAuth.h"
+#import "NSURLSessionTLS.h"
 #import "NSURLSessionUploadStream.h"
 
-@class _NSHSTSStorage, NSHTTPCookieStorage, NSURLSessionTaskMetrics, NSOperationQueue, NSString, NSData, NSSet, NSDictionary, NSMutableSet, NSMutableData, NSMutableArray, NSLock, NSHTTPURLResponse;
+@class _NSHSTSStorage, NSURLCredential, NSHTTPCookieStorage, NSURLSessionTaskMetrics, NSOperationQueue, NSString, NSData, NSSet, NSDictionary, NSMutableSet, NSMutableData, NSMutableArray, NSLock, NSHTTPURLResponse;
 
 // Concrete classes behind the abstract NSURLSession API. Instance variables
 // live in these @interfaces so that the i386 (fragile ABI) build can lay them out.
@@ -161,6 +163,16 @@ __attribute__((visibility("hidden")))
     CFAbsoluteTime _resourceDeadline;
     CFAbsoluteTime _startTime;
     BOOL _started;
+    // The credential a delegate gave, and the URL whose server asked for it.
+    NSURLCredential *_credential;
+    NSURL *_credentialURL;
+    _NSURLSessionAuthMethod _credentialMethod;
+    NSInteger _authFailureCount;
+    // Counts challenges offered and answered; an answer to an older one is ignored.
+    NSUInteger _challengeSerial;
+    BOOL _sentCredential;
+    // libcurl sends a Digest request twice; the first 401 is part of that.
+    int _expectsDigestChallenge;
     BOOL _metricsReportedByOwner;
     BOOL _finished;
     BOOL _awaitingDisposition;
@@ -260,6 +272,9 @@ __attribute__((visibility("hidden")))
 - (id)_initWithSession:(__NSCFURLSession *)session request:(NSURLRequest *)request protocols:(NSArray *)protocols identifier:(NSUInteger)identifier;
 
 @end
+
+// The TLS versions the configuration sets, for _NSURLSessionTLSConfigure.
+__attribute__((visibility("hidden"))) _NSURLSessionTLSVersions _NSURLSessionTLSVersionsOfConfiguration(NSURLSessionConfiguration *configuration);
 
 // The User-Agent of requests that do not set one.
 __attribute__((visibility("hidden"))) NSString *_NSURLSessionDefaultUserAgent(void);

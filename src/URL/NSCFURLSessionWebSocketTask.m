@@ -725,8 +725,12 @@ LOCKED_GETTER(NSURLSessionWebSocketCloseCode, closeCode, _closeCode)
     // Through an HTTP proxy, the connection is a tunnel to the server.
     curl->easy_setopt(easy, CURLOPT_HTTPPROXYTUNNEL, 1L);
     // As for data tasks: libcurl's TLS backend decides server trust.
-    curl->easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl->easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (_NSURLSessionTLSConfigure(easy, curl->easy_setopt, curl->easy_getinfo, _NSURLSessionTLSVersionsOfConfiguration([_session _configurationNoCopy])) != CURLE_OK &&
+        [[url scheme] caseInsensitiveCompare:@"https"] == NSOrderedSame)
+    {
+        [self _finishWithError:[self _URLErrorWithCode:NSURLErrorSecureConnectionFailed description:@"unsupported TLS version"]];
+        return;
+    }
 
     NSTimeInterval timeout = [request timeoutInterval];
     if (timeout == [NSURLRequest defaultTimeoutInterval])
@@ -760,7 +764,10 @@ LOCKED_GETTER(NSURLSessionWebSocketCloseCode, closeCode, _closeCode)
         long verifyResult = 0;
         if (code == CURLE_PEER_FAILED_VERIFICATION)
             curl->easy_getinfo(_easy, CURLINFO_SSL_VERIFYRESULT, &verifyResult);
-        [self _finishWithError:[self _URLErrorWithCode:_NSURLSessionErrorCodeForCurl(code, verifyResult)
+        NSInteger errorCode = _NSURLSessionErrorCodeForCurl(code, verifyResult);
+        if (_NSURLSessionTLSIsRefusal(code, _NSURLSessionTLSVersionsOfConfiguration([_session _configurationNoCopy])))
+            errorCode = NSURLErrorSecureConnectionFailed;
+        [self _finishWithError:[self _URLErrorWithCode:errorCode
                                            description:[NSString stringWithUTF8String:text]]];
         return;
     }
