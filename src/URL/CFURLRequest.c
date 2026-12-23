@@ -70,6 +70,8 @@ struct _CFURLRequest {
     CFArrayRef _contentDispositionEncodingFallbackArray;
     CFStringRef _boundInterfaceIdentifier;
     CFStringRef _cookiePartitionIdentifier;
+    // NSURLRequestAttribution: 0 is the developer default, 1 the user.
+    CFURLRequestAttribution _attribution;
 
     Boolean _mutable;
 };
@@ -160,6 +162,8 @@ static Boolean __CFURLRequestEqual(CFTypeRef cf1, CFTypeRef cf2) {
         // equality, like the network access settings above.
         request1->_allowsPersistentDNS != request2->_allowsPersistentDNS ||
         request1->_assumesHTTP3Capable != request2->_assumesHTTP3Capable ||
+        // GUESS: the attribution counts in equality, like the settings above.
+        request1->_attribution != request2->_attribution ||
         request1->_priority != request2->_priority ||
         request1->_stream != request2->_stream ||
         (request1->_flags & _kCFURLRequestFlagsAffectingEquality) !=
@@ -321,6 +325,7 @@ CFURLRequestRef CFURLRequestCreate(CFAllocatorRef allocator, CFURLRef url, CFURL
     request->_allowsConstrainedNetworkAccess = true;
     request->_allowsPersistentDNS = false;
     request->_assumesHTTP3Capable = false;
+    request->_attribution = CFURLRequestAttributionDeveloper;
     // GUESS: the cookie partition identifier is NULL until set.
     request->_shouldHandleCookies = true;
     request->_keys = CFArrayCreateMutable(allocator, 0, &kCFTypeArrayCallBacks);
@@ -534,6 +539,7 @@ CFMutableURLRequestRef CFURLRequestCreateMutableCopy(CFAllocatorRef allocator, C
     newReq->_allowsConstrainedNetworkAccess = request->_allowsConstrainedNetworkAccess;
     newReq->_allowsPersistentDNS = request->_allowsPersistentDNS;
     newReq->_assumesHTTP3Capable = request->_assumesHTTP3Capable;
+    newReq->_attribution = request->_attribution;
     newReq->_shouldHandleCookies = request->_shouldHandleCookies;
     newReq->_shouldUseHTTPPipelining = request->_shouldUseHTTPPipelining;
 
@@ -649,6 +655,19 @@ Boolean CFURLRequestSetAssumesHTTP3Capable(CFMutableURLRequestRef request, Boole
         return false;
     }
     request->_assumesHTTP3Capable = capable;
+    return true;
+}
+
+CFURLRequestAttribution CFURLRequestGetAttribution(CFURLRequestRef request) {
+    return request->_attribution;
+}
+
+Boolean CFURLRequestSetAttribution(CFMutableURLRequestRef request, CFURLRequestAttribution attribution) {
+    if (request->_mutable == false) {
+        return false;
+    }
+    // Stored only: no loader acts on it yet, as on macOS 26.7.3.
+    request->_attribution = attribution;
     return true;
 }
 
@@ -1051,6 +1070,7 @@ CFURLRequestRef _CFURLRequestCreateFromParcel(CFAllocatorRef allocator, CFProper
     PARCEL_GET_NUMBER(parcel, Double, double, request->_timeout, "timeout");
     PARCEL_GET_ENUM(parcel, request->_cachePolicy, "cachePolicy");
     PARCEL_GET_ENUM(parcel, request->_serviceType, "serviceType");
+    PARCEL_GET_ENUM(parcel, request->_attribution, "attribution");
 
     CFArrayRef keys = NULL;
     PARCEL_GET_RETAINED_OBJECT(parcel, CFArray, keys, "keys");
@@ -1097,6 +1117,7 @@ CFPropertyListRef _CFURLRequestCreateParcel(CFURLRequestRef request) {
     PARCEL_SET_NUMBER(parcel, Double, double, request->_timeout, "timeout");
     PARCEL_SET_ENUM(parcel, request->_cachePolicy, "cachePolicy");
     PARCEL_SET_ENUM(parcel, request->_serviceType, "serviceType");
+    PARCEL_SET_ENUM(parcel, request->_attribution, "attribution");
 
     return parcel;
 }

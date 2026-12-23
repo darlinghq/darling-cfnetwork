@@ -31,6 +31,13 @@ typedef CF_ENUM(UInt32, CFURLRequestNetworkServiceType) {
     CFURLNetworkServiceTypeVoice      = 4
 };
 
+// The request's attribution: whether it comes from the user or from an app.
+// Foundation gives and takes it as NSURLRequestAttribution.
+typedef CF_ENUM(UInt32, CFURLRequestAttribution) {
+    CFURLRequestAttributionDeveloper = 0,
+    CFURLRequestAttributionUser      = 1
+};
+
 __BEGIN_DECLS
 
 typedef const struct _CFURLRequest *CFURLRequestRef;
@@ -53,6 +60,7 @@ Boolean CFURLRequestAllowsConstrainedNetworkAccess(CFURLRequestRef request);
 Boolean CFURLRequestAllowsPersistentDNS(CFURLRequestRef request);
 Boolean CFURLRequestAssumesHTTP3Capable(CFURLRequestRef request);
 CFStringRef CFURLRequestGetCookiePartitionIdentifier(CFURLRequestRef request);
+CFURLRequestAttribution CFURLRequestGetAttribution(CFURLRequestRef request);
 CFStringRef CFURLRequestCopyHTTPMethod(CFURLRequestRef request);
 CFStringRef CFURLRequestCopyHTTPVersion(CFURLRequestRef request);
 CFStringRef CFURLRequestCopyValueForHTTPField(CFURLRequestRef request, CFStringRef field);
@@ -80,6 +88,7 @@ Boolean CFURLRequestSetAllowsConstrainedNetworkAccess(CFMutableURLRequestRef req
 Boolean CFURLRequestSetAllowsPersistentDNS(CFMutableURLRequestRef request, Boolean allowed);
 Boolean CFURLRequestSetAssumesHTTP3Capable(CFMutableURLRequestRef request, Boolean capable);
 Boolean CFURLRequestSetCookiePartitionIdentifier(CFMutableURLRequestRef request, CFStringRef identifier);
+Boolean CFURLRequestSetAttribution(CFMutableURLRequestRef request, CFURLRequestAttribution attribution);
 Boolean CFURLRequestSetHTTPMethod(CFMutableURLRequestRef request, CFStringRef method);
 CFIndex CFURLRequestAddValueForHTTPField(CFMutableURLRequestRef request, CFStringRef field, CFStringRef value);
 Boolean CFURLRequestSetHTTPFields(CFMutableURLRequestRef request, CFArrayRef keys, CFArrayRef values);
