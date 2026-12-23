@@ -2,9 +2,8 @@
 // can be loaded. They add no HTTP/2 or HTTP/3 support.
 //
 // Names, types and availability are from Apple's public documentation of
-// kCFHTTPVersion2_0 and kCFHTTPVersion3_0. The documentation does not give the
-// string values. They are UNVERIFIED on macOS: they follow the form of
-// kCFHTTPVersion1_1 ("HTTP/1.1") and what independent reimplementations use.
+// kCFHTTPVersion2_0 and kCFHTTPVersion3_0. The string
+// values are what a program prints on macOS 26.7.3.
 
 #include <CoreFoundation/CoreFoundation.h>
 
