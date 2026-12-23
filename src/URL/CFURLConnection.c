@@ -165,6 +165,8 @@ struct _CFURLConnection {
 
     OSSpinLock eventsLock;
     CFMutableArrayRef events;
+    // Set while the client defers callbacks: the events stay queued until it stops.
+    volatile Boolean defersCallbacks;
 
     pthread_mutex_t modeLock;
     CFRunLoopRef runLoop;
@@ -970,7 +972,7 @@ void CFURLConnectionSetHandler(CFURLConnectionRef conn, const CFURLConnectionHan
 
 static void connectionSourcePerform(struct _CFURLConnection *connection) {
     ConnectionEvent *event;
-    while ((event = dequeueConnectionEvent(connection))) {
+    while (!connection->defersCallbacks && (event = dequeueConnectionEvent(connection))) {
         switch (event->type) {
             case kConnectionEventGotResponse: {
                 if (connection->handler.response) {
@@ -1269,6 +1271,15 @@ static void *CFURLConnectionManager(void *ctx) {
 
 void CFURLConnectionStart(CFURLConnectionRef conn) {
     enqueueConnection(conn);
+}
+
+// While DEFERS is true the connection delivers none of its events (response, data, completion, failure) to the
+// handler; they are delivered in order once it is false again. The connection itself keeps loading.
+__attribute__((visibility("hidden"))) void __CFURLConnectionSetDefersCallbacks(CFURLConnectionRef conn, Boolean defers) {
+    struct _CFURLConnection *connection = (struct _CFURLConnection *)conn;
+    connection->defersCallbacks = defers;
+    if (!defers)
+        signalConnectionSource(connection);
 }
 
 void CFURLConnectionCancel(CFURLConnectionRef conn) {

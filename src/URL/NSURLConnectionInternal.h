@@ -6,6 +6,9 @@
 @class NSMutableDictionary;
 @class NSMutableArray;
 
+// Holds back the events of CONNECTION while DEFERS is true (CFURLConnection.c).
+__attribute__((visibility("hidden"))) void __CFURLConnectionSetDefersCallbacks(CFURLConnectionRef connection, Boolean defers);
+
 struct InternalInit {
     NSURLConnection *connection;
     NSURLRequest *request;
@@ -55,6 +58,7 @@ CF_PRIVATE
 - (NSURLRequest *)currentRequest;
 - (NSURLRequest *)originalRequest;
 - (NSDictionary *)_connectionProperties;
+- (void)_setDefersCallbacks:(BOOL)defers;
 - (void)dealloc;
 - (id)initWithInfo:(const struct InternalInit *)info;
 
