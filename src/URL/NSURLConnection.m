@@ -597,6 +597,11 @@ static CFCachedURLResponseRef cache(const void *info, CFCachedURLResponseRef cac
     return _connectionProperties;
 }
 
+- (void)_setDefersCallbacks:(BOOL)defers
+{
+    __CFURLConnectionSetDefersCallbacks(_cfurlconnection, defers);
+}
+
 - (void)start
 {
     if (!_connectionActive && _connection) {
@@ -733,6 +738,30 @@ static void *loaderThreadMain(void *unused)
 - (id)initWithRequest:(NSURLRequest *)request delegate:(id<NSURLConnectionDelegate>)delegate
 {
     return [self initWithRequest:request delegate:delegate startImmediately:YES];
+}
+
+// SPI that WebKit's resource loader makes its connections with. Black-box observation on macOS 26.7.3
+// (tests/nsurlconnection-webkit-spi.m): it behaves as -initWithRequest:delegate:startImmediately:, so a
+// connection made with startImmediately NO loads once it is sent -start. The connection properties tune the
+// socket streams and the timing data, and a nonzero maxContentLength limits the response; this implementation
+// has neither, so they are not used. A connection consults the URL cache as usual.
+- (id)_initWithRequest:(NSURLRequest *)request delegate:(id)delegate usesCache:(BOOL)usesCache maxContentLength:(long long)maxContentLength startImmediately:(BOOL)startImmediately connectionProperties:(NSDictionary *)connectionProperties
+{
+    return [self initWithRequest:request delegate:delegate startImmediately:startImmediately];
+}
+
+// SPI: the timing data of the load. macOS returns nil for a connection made without timing options; no timing
+// data is collected here, so it is always nil.
+- (NSDictionary *)_timingData
+{
+    return nil;
+}
+
+// SPI: while YES, the delegate gets no callbacks; the ones held back are delivered in order once it is NO again
+// (observed on macOS 26.7.3, tests/nsurlconnection-webkit-spi.m). WebKit defers its loads with it.
+- (void)setDefersCallbacks:(BOOL)defers
+{
+    [_internal _setDefersCallbacks:defers];
 }
 
 - (void)dealloc
