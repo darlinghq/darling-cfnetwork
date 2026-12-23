@@ -717,14 +717,25 @@ static void *loaderThreadMain(void *unused)
     return [[[NSURLConnection alloc] initWithRequest:request delegate:delegate startImmediately:YES] autorelease];
 }
 
+// The schemes the URL loading system loads itself, whether or not NSURLProtocol subclasses are registered.
+static BOOL isBuiltInScheme(NSString *scheme)
+{
+    static NSString *const schemes[] = { @"http", @"https", @"file", @"ftp", @"data", @"about" };
+    for (size_t idx = 0; idx < sizeof(schemes) / sizeof(schemes[0]); idx++) {
+        if ([scheme caseInsensitiveCompare:schemes[idx]] == NSOrderedSame)
+            return YES;
+    }
+    return NO;
+}
+
 + (BOOL)canHandleRequest:(NSURLRequest *)request
 {
-    if ([[NSURLProtocol _registeredClasses] count] == 0) {
+    NSString *scheme = [[request URL] scheme];
+    if (scheme == nil)
+        return NO;
+    if (isBuiltInScheme(scheme))
         return YES;
-    }
-    else {
-        return [NSURLProtocol _protocolClassForRequest:request] != Nil;
-    }
+    return [NSURLProtocol _protocolClassForRequest:request] != Nil;
 }
 
 - (id)initWithRequest:(NSURLRequest *)request delegate:(id<NSURLConnectionDelegate>)delegate startImmediately:(BOOL)startImmediately
