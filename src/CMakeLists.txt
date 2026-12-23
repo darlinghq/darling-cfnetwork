@@ -59,6 +59,7 @@ set(cfnetwork_sources
 	URL/CFNSURLConnection.m
 	HTTP/CFHTTPServer.c
 	HTTP/CFHTTPMessage.c
+	HTTP/CFHTTPVersions.c
 	HTTP/CFHTTPStream.c
 	# HTTP/SPNEGO/spnegoKrb.cpp
 	# HTTP/SPNEGO/spnegoDER.cpp
