@@ -156,7 +156,7 @@ int main(int argc, char **argv)
         {
             NSString *path = [NSString stringWithFormat:@"/auth?realm=caf%%C3%%A9&charset=%@", charset];
             result = run([NSURLRequest requestWithURL:urlFor(port, path)], NO, 0, ^(Delegate *d, NSURLAuthenticationChallenge *challenge, Answer answer) {
-                // The bytes are read as Latin-1 (QUIRK, as on macOS)
+                // The bytes are read as Latin-1, as on macOS
                 expect([challenge.protectionSpace.realm isEqualToString:[charset isEqualToString:@"utf-8"] ? @"caf\u00c3\u00a9" : @"caf\u00e9"], [@"a realm sent as " stringByAppendingString:charset]);
                 answer(NSURLSessionAuthChallengeUseCredential, credential(@"secret"));
             });

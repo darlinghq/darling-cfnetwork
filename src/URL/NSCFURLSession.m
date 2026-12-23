@@ -1727,8 +1727,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     NSMutableArray *spaces = [NSMutableArray array];
     for (size_t i = 0; i < count; i++)
     {
-        // QUIRK: the realm's bytes are read as Latin-1, also when the server sent UTF-8. Black-box observation on
-        // macOS 10.14.4 and 26.7.3 (tier 2). Test: tests/nsurlsession-auth.m
+        // Bytes above ASCII in a field value are ISO-8859-1 (RFC 7230 3.2.4), and macOS 10.14.4 and 26.7.3 read a
+        // realm so also when the server sent UTF-8 (black-box observation). Test: tests/nsurlsession-auth.m
         NSString *realm = [NSString stringWithCString:challenges[i].realm encoding:NSISOLatin1StringEncoding];
         NSURLProtectionSpace *space = [[[NSURLProtectionSpace alloc] initWithHost:[url host] port:effectivePort(url) protocol:protocol realm:realm
             authenticationMethod:challenges[i].method == _NSURLSessionAuthDigest ? NSURLAuthenticationMethodHTTPDigest : NSURLAuthenticationMethodHTTPBasic] autorelease];
