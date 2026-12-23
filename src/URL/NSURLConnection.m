@@ -36,6 +36,10 @@
 #define __block
 #endif
 
+@interface NSURLConnection (ResourceLoader)
++ (CFRunLoopRef)resourceLoaderRunLoop;
+@end
+
 @implementation NSURLConnectionInternal
 
 #if __BLOCKS__
@@ -604,8 +608,14 @@ static CFCachedURLResponseRef cache(const void *info, CFCachedURLResponseRef cac
         _delegate = [_delegate retain];
         _connection = [_connection retain];
         [self retain];
-        if(!_scheduledInRunLoop)
-        {
+        if (!_scheduledInRunLoop && _delegateQueue != nil) {
+            // Documented: a connection with a delegate queue calls its delegate on that queue, in place of
+            // being scheduled in a run loop. It is serviced on the URL loader thread, so it loads whatever
+            // the thread that started it does: blocks, or runs its run loop in another mode (observed on
+            // macOS 26.7.3, tests/nsurlconnection-delegate-queue-blocked-thread.m).
+            CFURLConnectionScheduleWithRunLoop(_cfurlconnection, [NSURLConnection resourceLoaderRunLoop], kCFRunLoopDefaultMode);
+            _scheduledInRunLoop = YES;
+        } else if (!_scheduledInRunLoop) {
             [self scheduleInRunLoop:[NSRunLoop currentRunLoop] forMode:NSDefaultRunLoopMode];
         }
         
