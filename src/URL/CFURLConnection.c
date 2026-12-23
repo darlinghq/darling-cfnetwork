@@ -31,13 +31,6 @@
 const CFStringRef _kCFURLConnectionPropertyShouldSniff = CFSTR("_kCFURLConnectionPropertyShouldSniff");
 #include "CFRuntimeUtils.h"
 
-#ifndef NDEBUG
-#define CACHE_LOG_ENABLED
-#define CACHE_LOG(format, arguments...) debugLog("CACHE-DBG", format, ##arguments)
-#else
-#define CACHE_LOG(format, arguments...)
-#endif
-
 // https://devforums.apple.com/message/108292#108292
 #define CFURLREQUEST_MIN_TIMEOUT 240.0
 
@@ -1421,43 +1414,12 @@ static void setProxy(CFReadStreamRef stream) {
     }
 }
 
-static void debugLog(const char* tag, CFStringRef format, ...) {
-    va_list arguments;
-    va_start(arguments, format);
-    CFStringRef message = CFStringCreateWithFormatAndArguments(
-        kCFAllocatorDefault,
-        NULL, format, arguments);
-    va_end(arguments);
-
-    CFIndex utf8Length = 1 + CFStringGetMaximumSizeForEncoding(
-        CFStringGetLength(message),
-        kCFStringEncodingUTF8);
-    char utf8[utf8Length];
-    if (CFStringGetCString(message, utf8, utf8Length, kCFStringEncodingUTF8)) {
-        RELEASE_LOG("%s: %s", tag, utf8);
-    }
-    CFRelease(message);
-}
-
 static void startCaching(struct _CFURLConnection *connection) {
     if (connection->cachingState != kCachingStateNotCaching) {
         return;
     }
 
     Boolean cacheable = _CFURLResponseIsCacheableWithRequest(connection->response, connection->request);
-#ifdef CACHE_LOG_ENABLED
-    {
-        CFTypeRef cacheControl = NULL;
-        CFDictionaryRef responseHeaders = CFURLResponseGetHeaderFields(connection->response);
-        if (responseHeaders) {
-            cacheControl = CFDictionaryGetValue(responseHeaders, CFSTR("Cache-Control"));
-        }
-        CACHE_LOG(CFSTR("%s request to '%@', Cache-Control is '%@'"),
-            (cacheable ? "CACHING" : "not caching"),
-            CFURLRequestGetURL(connection->request),
-            cacheControl);
-    }
-#endif
     if (!cacheable) {
         return;
     }
@@ -1499,10 +1461,6 @@ static void cacheData(struct _CFURLConnection *connection, CFDataRef data) {
     }
 
     if (cachedDataSize > maxCachedDataSize) {
-        CACHE_LOG(CFSTR("STOPPING caching request to '%@' because it exceeded maximum size (%zu > %zu)"),
-            CFURLRequestGetURL(connection->request),
-            cachedDataSize,
-            maxCachedDataSize);
         // Stop caching
         connection->cachingState = kCachingStateNotCaching;
         CFArrayRemoveAllValues(connection->cachedDataArray);
@@ -1583,18 +1541,12 @@ static Boolean replayCached(struct _CFURLConnection *connection) {
         }
 #endif
         if (responseSource != kCFURLResponseSourceCache) {
-            CACHE_LOG(CFSTR("not replaying EXPIRED response for '%@'"),
-                CFURLRequestGetURL(connection->request));
             break;
         }
 
         if (!CFCachedURLResponseLoadData(cachedResponse, &data)) {
             break;
         }
-
-        CACHE_LOG(CFSTR("REPLAYING cached response for '%@', data size: %zd bytes"),
-            CFURLRequestGetURL(connection->request),
-            CFCachedURLResponseGetDataSize(cachedResponse));
 
         connection->cachingState = kCachingStateReplayingCached;
 
