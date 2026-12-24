@@ -24,6 +24,12 @@
 #include "CFRuntime.h"
 #include <zlib.h>
 #include <pthread.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "CFHTTPCookieStorage.h"
 
 // A connection property: a CFBoolean, whether the loader may sniff the MIME
@@ -148,6 +154,8 @@ struct _CFURLConnection {
     Boolean streamValid;
     Boolean finished;
 
+    // A file: URL is read from the file system; there is no HTTP message then.
+    Boolean isFile;
     // Owned: openConnection() sets the Cookie header on it after the stream has been made from it.
     CFHTTPMessageRef message;
     CFURLRequestRef request;
@@ -333,7 +341,183 @@ static Boolean noopCredentialStorage(const void *info) {
     return true;
 }
 
+static void connectionGotResponse(struct _CFURLConnection *connection, CFURLResponseRef response);
+static void connectionFailed(struct _CFURLConnection *connection, CFErrorRef error);
+
+static Boolean isFileURL(CFURLRef url) {
+    CFStringRef scheme = url ? CFURLCopyScheme(url) : NULL;
+    if (scheme == NULL) {
+        return false;
+    }
+    Boolean isFile = CFStringCompare(scheme, CFSTR("file"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    CFRelease(scheme);
+    return isFile;
+}
+
+// The MIME types of the file name extensions macOS 26.7.3 reports for files loaded through NSURLConnection.
+static const struct {
+    const char *extension;
+    const char *mimeType;
+} fileExtensionTypes[] = {
+    { "aac", "audio/aac" }, { "aif", "audio/aiff" }, { "aiff", "audio/aiff" }, { "avi", "video/avi" },
+    { "avif", "image/avif" }, { "bmp", "image/bmp" }, { "css", "text/css" }, { "csv", "text/csv" },
+    { "dmg", "application/x-apple-diskimage" }, { "doc", "application/msword" },
+    { "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+    { "flac", "audio/flac" }, { "gif", "image/gif" }, { "gz", "application/x-gzip" }, { "heic", "image/heic" },
+    { "htm", "text/html" }, { "html", "text/html" }, { "ico", "image/vnd.microsoft.icon" }, { "ics", "text/calendar" },
+    { "jar", "application/java-archive" }, { "jpe", "image/jpeg" }, { "jpeg", "image/jpeg" }, { "jpg", "image/jpeg" },
+    { "js", "text/javascript" }, { "json", "application/json" }, { "m4a", "audio/x-m4a" }, { "m4v", "video/x-m4v" },
+    { "markdown", "text/markdown" }, { "md", "text/markdown" }, { "mjs", "text/javascript" }, { "mov", "video/quicktime" },
+    { "mp3", "audio/mpeg" }, { "mp4", "video/mp4" }, { "mpeg", "video/mpeg" }, { "mpg", "video/mpeg" },
+    { "oga", "audio/ogg" }, { "ogg", "audio/ogg" }, { "otf", "font/otf" }, { "pdf", "application/pdf" },
+    { "png", "image/png" }, { "rss", "application/rss+xml" }, { "rtf", "text/rtf" }, { "shtml", "text/html" },
+    { "svg", "image/svg+xml" }, { "svgz", "image/svg+xml" }, { "tar", "application/x-tar" },
+    { "text", "text/plain" }, { "tif", "image/tiff" }, { "tiff", "image/tiff" },
+    { "tsv", "text/tab-separated-values" }, { "ttf", "font/ttf" }, { "txt", "text/plain" }, { "vcf", "text/vcard" },
+    { "vtt", "text/vtt" }, { "wav", "audio/vnd.wave" }, { "webm", "video/webm" }, { "webp", "image/webp" },
+    { "xht", "application/xhtml+xml" }, { "xhtml", "application/xhtml+xml" }, { "xls", "application/vnd.ms-excel" },
+    { "xml", "application/xml" }, { "zip", "application/zip" },
+};
+
+static CFStringRef copyMIMETypeForExtension(CFURLRef url) {
+    CFStringRef extension = CFURLCopyPathExtension(url);
+    if (extension == NULL) {
+        return NULL;
+    }
+    char name[16];
+    Boolean converted = CFStringGetCString(extension, name, sizeof(name), kCFStringEncodingUTF8);
+    CFRelease(extension);
+    if (!converted) {
+        return NULL;
+    }
+    for (size_t idx = 0; idx < sizeof(fileExtensionTypes) / sizeof(fileExtensionTypes[0]); idx++) {
+        if (strcasecmp(name, fileExtensionTypes[idx].extension) == 0) {
+            return CFStringCreateWithCString(kCFAllocatorDefault, fileExtensionTypes[idx].mimeType, kCFStringEncodingUTF8);
+        }
+    }
+    return NULL;
+}
+
+// Whether BYTES start with PATTERN, comparing ASCII letters case-insensitively.
+static Boolean startsWithCaseless(const UInt8 *bytes, size_t length, const char *pattern) {
+    size_t patternLength = strlen(pattern);
+    return length >= patternLength && strncasecmp((const char *)bytes, pattern, patternLength) == 0;
+}
+
+static Boolean startsWith(const UInt8 *bytes, size_t length, const char *pattern, size_t patternLength) {
+    return length >= patternLength && memcmp(bytes, pattern, patternLength) == 0;
+}
+
+// The type of content whose file name says nothing, following the rules for identifying an unknown MIME type of the
+// WHATWG MIME Sniffing standard (https://mimesniff.spec.whatwg.org/): HTML and XML by their leading markup, a few
+// formats by their signatures, then text unless a byte only binary data has; empty content is text.
+static CFStringRef copySniffedMIMEType(const UInt8 *bytes, size_t length) {
+    static const char *const htmlTags[] = {
+        "<!DOCTYPE HTML", "<HTML", "<HEAD", "<SCRIPT", "<IFRAME", "<H1", "<DIV", "<FONT", "<TABLE", "<A", "<STYLE",
+        "<TITLE", "<B", "<BODY", "<BR", "<P", "<!--",
+    };
+    size_t start = 0;
+    while (start < length && (bytes[start] == '\t' || bytes[start] == '\n' || bytes[start] == '\f' ||
+                              bytes[start] == '\r' || bytes[start] == ' ')) {
+        start++;
+    }
+    const UInt8 *markup = bytes + start;
+    size_t markupLength = length - start;
+    for (size_t idx = 0; idx < sizeof(htmlTags) / sizeof(htmlTags[0]); idx++) {
+        size_t tagLength = strlen(htmlTags[idx]);
+        // a tag name ends with a space or a ">"
+        if (startsWithCaseless(markup, markupLength, htmlTags[idx]) && markupLength > tagLength &&
+            (markup[tagLength] == ' ' || markup[tagLength] == '>')) {
+            return CFSTR("text/html");
+        }
+    }
+    if (startsWith(markup, markupLength, "<?xml", 5)) {
+        return CFSTR("text/xml");
+    }
+    if (startsWith(bytes, length, "%PDF-", 5)) {
+        return CFSTR("application/pdf");
+    }
+    if (startsWith(bytes, length, "\x89PNG\r\n\x1a\n", 8)) {
+        return CFSTR("image/png");
+    }
+    if (startsWith(bytes, length, "GIF87a", 6) || startsWith(bytes, length, "GIF89a", 6)) {
+        return CFSTR("image/gif");
+    }
+    if (startsWith(bytes, length, "\xff\xd8\xff", 3)) {
+        return CFSTR("image/jpeg");
+    }
+    if (startsWith(bytes, length, "\xfe\xff", 2) || startsWith(bytes, length, "\xff\xfe", 2) ||
+        startsWith(bytes, length, "\xef\xbb\xbf", 3)) {
+        return CFSTR("text/plain");
+    }
+    for (size_t idx = 0; idx < length; idx++) {
+        UInt8 byte = bytes[idx];
+        if (byte <= 0x08 || byte == 0x0b || (byte >= 0x0e && byte <= 0x1a) || (byte >= 0x1c && byte <= 0x1f)) {
+            return CFSTR("application/octet-stream");
+        }
+    }
+    return CFSTR("text/plain");
+}
+
+static void failConnection(struct _CFURLConnection *connection, CFIndex code) {
+    CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, code, NULL);
+    connectionFailed(connection, error);
+    CFRelease(error);
+}
+
+static CFIndex fileErrorCode(int error) {
+    return error == EACCES || error == EPERM ? kCFURLErrorNoPermissionsToReadFile : kCFURLErrorFileDoesNotExist;
+}
+
+// A file: URL gets a plain URL response, made before the file is read: its MIME type is that of the file name
+// extension, else what the start of the file looks like; its expected length is the file's size, unknown (-1) for
+// an empty file; it has no text encoding name. A missing file and a directory fail the load.
+static void openFileConnection(struct _CFURLConnection *connection) {
+    CFURLRef url = CFURLRequestGetURL(connection->request);
+    char path[PATH_MAX];
+    struct stat info;
+    if (!CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof(path))) {
+        failConnection(connection, kCFURLErrorFileDoesNotExist);
+        return;
+    }
+    if (stat(path, &info) != 0) {
+        failConnection(connection, fileErrorCode(errno));
+        return;
+    }
+    if (S_ISDIR(info.st_mode)) {
+        failConnection(connection, kCFURLErrorFileIsDirectory);
+        return;
+    }
+
+    CFStringRef mimeType = copyMIMETypeForExtension(url);
+    if (mimeType == NULL) {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            failConnection(connection, fileErrorCode(errno));
+            return;
+        }
+        UInt8 head[512];
+        ssize_t length = read(fd, head, sizeof(head));
+        close(fd);
+        mimeType = copySniffedMIMEType(head, length > 0 ? (size_t)length : 0);
+    }
+    CFURLResponseRef response = CFURLResponseCreate(kCFAllocatorDefault, url, mimeType,
+                                                    info.st_size > 0 ? (int64_t)info.st_size : -1, NULL);
+    CFRelease(mimeType);
+    connectionGotResponse(connection, response);
+    CFRelease(response);
+
+    connection->streamValid = true;
+    connection->lastScheduleTime = CFAbsoluteTimeGetCurrent();
+    CFReadStreamScheduleWithRunLoop(connection->stream, CFRunLoopGetCurrent(), kCFRunLoopCommonModes);
+    CFReadStreamOpen(connection->stream);
+}
+
 static void openConnection(struct _CFURLConnection * connection) {
+    if (connection->isFile) {
+        openFileConnection(connection);
+        return;
+    }
     if (replayCached(connection)) {
         return;
     }
@@ -912,12 +1096,18 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     if (connection->createdTime <= 0) {
         connection->createdTime = CFURLREQUEST_MIN_TIMEOUT;
     }
-    connection->message = CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, request);
-    if (connection->message) {
-        connection->stream = CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, connection->message);
-    }
-    else {
-        connection->stream = NULL;
+    connection->isFile = isFileURL(CFURLRequestGetURL(request));
+    if (connection->isFile) {
+        connection->message = NULL;
+        connection->stream = CFReadStreamCreateWithFile(kCFAllocatorDefault, CFURLRequestGetURL(request));
+    } else {
+        connection->message = CFHTTPMessageCreateRequestFromURLRequest(kCFAllocatorDefault, request);
+        if (connection->message) {
+            connection->stream = CFReadStreamCreateForHTTPRequest(kCFAllocatorDefault, connection->message);
+        }
+        else {
+            connection->stream = NULL;
+        }
     }
 
     CFOptionFlags flags = kCFStreamEventOpenCompleted |
@@ -925,7 +1115,9 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     kCFStreamEventErrorOccurred |
     kCFStreamEventEndEncountered;
 
-    setProxy(connection->stream);
+    if (!connection->isFile) {
+        setProxy(connection->stream);
+    }
 
     CFStreamClientContext clientContext = {
         .version = 0,
@@ -1622,8 +1814,9 @@ static Boolean replayCached(struct _CFURLConnection *connection) {
 }
 
 static ContentEncoding parseContentEncoding(CFURLResponseRef response) {
+    // a response that is no HTTP response (that of a file) has no header fields
     CFDictionaryRef headerFields = CFURLResponseGetHeaderFields(response);
-    CFStringRef value = (CFStringRef)CFDictionaryGetValue(headerFields, CFSTR("Content-Encoding"));
+    CFStringRef value = headerFields ? (CFStringRef)CFDictionaryGetValue(headerFields, CFSTR("Content-Encoding")) : NULL;
 
     if (!value) {
         return kContentEncodingNone;

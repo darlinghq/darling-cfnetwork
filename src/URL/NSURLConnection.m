@@ -57,6 +57,14 @@
 }
 #endif /* __BLOCKS__ */
 
+// An HTTP load answers an NSHTTPURLResponse; any other load (a file) answers a plain NSURLResponse.
+static NSURLResponse *responseForCFURLResponse(CFURLResponseRef response)
+{
+    if (response != NULL && !CFURLResponseIsHTTPResponse(response))
+        return [NSURLResponse _responseWithCFURLResponse:response];
+    return [NSHTTPURLResponse _responseWithCFURLResponse:response];
+}
+
 static Boolean canAuth(const void *info, CFURLProtectionSpaceRef cfspace)
 {
     NSURLConnectionInternal *connectionInternal = [(_NSWeakRef *)info object];
@@ -285,7 +293,7 @@ static void response(const void *info, CFURLResponseRef response) {
     { // delegate queues are a Mac OS X 10.7 addition: the delegate is called right away
 #endif
         NS_AUTORELEASEPOOL_BEGIN
-            NSHTTPURLResponse *urlResponse = [NSHTTPURLResponse _responseWithCFURLResponse:response];
+            NSURLResponse *urlResponse = responseForCFURLResponse(response);
             [connectionInternal->_delegate connection:connectionInternal->_connection didReceiveResponse:urlResponse];
         NS_AUTORELEASEPOOL_END
 #if __BLOCKS__
@@ -860,7 +868,7 @@ static BOOL isBuiltInScheme(NSString *scheme)
     }
     if (response)
     {
-        *response = resp ? [NSHTTPURLResponse _responseWithCFURLResponse:resp] : NULL;
+        *response = resp ? responseForCFURLResponse(resp) : NULL;
     }
     if (resp != NULL)
     {
@@ -893,7 +901,7 @@ static BOOL isBuiltInScheme(NSString *scheme)
 
     CFMutableURLRequestRef req = CFURLRequestCreateMutableCopy(kCFAllocatorDefault, [request _CFURLRequest]);
     CFURLConnectionSendAsynchronousRequest(req, ^(CFURLResponseRef response, CFDataRef data, CFErrorRef error) {
-        NSURLResponse *resp = [NSHTTPURLResponse _responseWithCFURLResponse:response];
+        NSURLResponse *resp = responseForCFURLResponse(response);
         NSData *d = (NSData *)data;
         NSError *err = (NSError *)error;
         [queue addOperationWithBlock:^{
