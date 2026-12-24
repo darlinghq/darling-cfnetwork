@@ -19,6 +19,7 @@ CF_PRIVATE
 @interface NSURLProtocol (Internal)
 
 + (Class)_protocolClassForRequest:(NSURLRequest *)request;
++ (Class)_protocolClassForRequest:(NSURLRequest *)request skipAppSSO:(BOOL)skipAppSSO;
 
 + (NSArray *)_registeredClasses;
 

@@ -7,6 +7,7 @@
 
 #import <Foundation/NSURLProtocol.h>
 #import "NSURLProtocolInternal.h"
+#import "NSURLConnectionInternal.h"
 #import <Foundation/NSObjectInternal.h>
 #import <Foundation/NSURLRequest.h>
 #import "NSURLRequestInternal.h"
@@ -36,7 +37,7 @@ static NSMutableArray *sRegisteredClasses = nil;
 
 - (void)URLProtocol:(NSURLProtocol *)protocol didLoadData:(NSData *)data
 {
-    [self.delegate connection:self.connection didReceiveData:data];
+    __NSURLConnectionDeliverData(self.delegate, self.connection, data);
 }
 
 - (void)URLProtocolDidFinishLoading:(NSURLProtocol *)protocol
@@ -99,6 +100,13 @@ static NSMutableArray *sRegisteredClasses = nil;
         }
     }
     return Nil;
+}
+
+// The variant WebKit uses: skipAppSSO leaves out the protocols of app single sign-on extensions, which Darling
+// does not have, so the class is the one -_protocolClassForRequest: finds.
++ (Class)_protocolClassForRequest:(NSURLRequest *)request skipAppSSO:(BOOL)skipAppSSO
+{
+    return [self _protocolClassForRequest:request];
 }
 
 

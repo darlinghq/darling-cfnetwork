@@ -5,9 +5,17 @@
 
 @class NSMutableDictionary;
 @class NSMutableArray;
+@class NSOperation;
 
 // Holds back the events of CONNECTION while DEFERS is true (CFURLConnection.c).
 __attribute__((visibility("hidden"))) void __CFURLConnectionSetDefersCallbacks(CFURLConnectionRef connection, Boolean defers);
+
+// Hands DATA to the delegate of CONNECTION: through -connection:didReceiveData:lengthReceived: when the delegate
+// implements it, else through -connection:didReceiveData:.
+__attribute__((visibility("hidden"))) void __NSURLConnectionDeliverData(id delegate, NSURLConnection *connection, NSData *data);
+
+// Whether the delegate takes data in either way.
+__attribute__((visibility("hidden"))) BOOL __NSURLConnectionDelegateTakesData(id delegate);
 
 struct InternalInit {
     NSURLConnection *connection;
@@ -46,6 +54,8 @@ CF_PRIVATE
     BOOL _connectionActive;
     CFURLConnectionRef _cfurlconnection;
     NSURLProtocol *_protocol;
+    NSMutableArray *_pendingDelegateOperations;    // delegate calls waiting for the one on the delegate queue
+    BOOL _delegateOperationQueued;
 }
 
 - (void)performDefaultHandlingForAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
@@ -55,6 +65,9 @@ CF_PRIVATE
 - (BOOL)isConnectionActive;
 - (void)setConnectionActive:(BOOL)active;
 - (void)_setDelegateQueue:(NSOperationQueue *)queue;
+#if __BLOCKS__
+- (void)_addDelegateOperation:(NSOperation *)operation;
+#endif
 - (NSURLRequest *)currentRequest;
 - (NSURLRequest *)originalRequest;
 - (NSDictionary *)_connectionProperties;
