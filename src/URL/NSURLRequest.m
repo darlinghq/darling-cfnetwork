@@ -142,11 +142,19 @@ static NSTimeInterval defaultTimeout = 60.0;
     return [[(NSString *)CFURLRequestGetCookiePartitionIdentifier(_internal->request) retain] autorelease];
 }
 
+- (NSURLRequestAttribution)attribution
+{
+    return (NSURLRequestAttribution)CFURLRequestGetAttribution(_internal->request);
+}
+
 // Keyed coding. The archive holds the URL, cache policy, timeout, main document
 // URL, network service type, cellular access, and the HTTP method, header
 // fields, body and the cookie and pipelining flags. An HTTP body stream is not
 // archived (it cannot be). All decodes are class-checked, so the request can
-// be unarchived with secure coding required.
+// be unarchived with secure coding required. The attribution is deliberately
+// not archived: Apple's archive key for it is unknown, and a WebKit network
+// process sets it on the request it has just built. It does travel in the
+// CFURLRequest parcel.
 + (BOOL)supportsSecureCoding
 {
     return YES;
@@ -496,7 +504,7 @@ static const struct {
 
 // The getters are inherited from NSURLRequest; the setters are written out below.
 @dynamic allowsCellularAccess, allowsExpensiveNetworkAccess, allowsConstrainedNetworkAccess;
-@dynamic allowsPersistentDNS, assumesHTTP3Capable, cookiePartitionIdentifier;
+@dynamic allowsPersistentDNS, assumesHTTP3Capable, cookiePartitionIdentifier, attribution;
 
 - (id)_initWithCFURLRequest:(CFURLRequestRef)req
 {
@@ -559,6 +567,11 @@ static const struct {
 - (void)setCookiePartitionIdentifier:(NSString *)identifier
 {
     CFURLRequestSetCookiePartitionIdentifier((CFMutableURLRequestRef)[self _CFURLRequest], (CFStringRef)identifier);
+}
+
+- (void)setAttribution:(NSURLRequestAttribution)attribution
+{
+    CFURLRequestSetAttribution((CFMutableURLRequestRef)[self _CFURLRequest], (CFURLRequestAttribution)attribution);
 }
 
 @end

@@ -289,6 +289,21 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
     return [configuration autorelease];
 }
 
+// A background configuration is a default one with an identifier, and, as documented, it sends launch
+// events by default. There is no transfer daemon: its sessions transfer in the process, while it runs.
++ (NSURLSessionConfiguration *)backgroundSessionConfigurationWithIdentifier:(NSString *)identifier
+{
+    __NSCFURLSessionConfiguration *configuration = (__NSCFURLSessionConfiguration *)[self defaultSessionConfiguration];
+    [configuration _becomeBackgroundConfigurationWithIdentifier:identifier];
+    return configuration;
+}
+
+// The name before macOS 10.10, deprecated since.
++ (NSURLSessionConfiguration *)backgroundSessionConfiguration:(NSString *)identifier
+{
+    return [self backgroundSessionConfigurationWithIdentifier:identifier];
+}
+
 // ~/Library/HTTPStorages/<bundle identifier or process name>, beside the cookies of the process.
 + (NSURL *)_defaultHSTSStorageURL
 {
@@ -326,6 +341,14 @@ static uint16_t versionOfSSLProtocol(SSLProtocol protocol)
 }
 
 @implementation __NSCFURLSessionConfiguration
+
+- (void)_becomeBackgroundConfigurationWithIdentifier:(NSString *)identifier
+{
+    identifier = [identifier copy];
+    [_identifier release];
+    _identifier = identifier;
+    _sessionSendsLaunchEvents = YES;
+}
 
 @synthesize identifier = _identifier;
 @synthesize requestCachePolicy = _requestCachePolicy;
