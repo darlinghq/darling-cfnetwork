@@ -63,6 +63,7 @@ __attribute__((visibility("hidden")))
     _NSHSTSStorage *_hstsStorage;
     BOOL _ephemeral;
 }
+- (void)_becomeBackgroundConfigurationWithIdentifier:(NSString *)identifier;
 @end
 
 __attribute__((visibility("hidden")))
