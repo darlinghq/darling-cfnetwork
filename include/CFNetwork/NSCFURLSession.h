@@ -58,12 +58,27 @@ __attribute__((visibility("hidden")))
     BOOL _usesNWLoader;
     BOOL _allowsHSTSWithUntrustedRootCertificate;
     BOOL _skipsStackTraceCapture;
+    id _appleIDContext;
 @package
     // Set by NSURLSessionConfiguration's factory methods.
     _NSHSTSStorage *_hstsStorage;
     BOOL _ephemeral;
 }
 - (void)_becomeBackgroundConfigurationWithIdentifier:(NSString *)identifier;
+@end
+
+typedef void (^_NSURLSessionAppleIDAnswer)(BOOL proceed, NSDictionary *headers, NSURLRequest *request);
+
+// What a session sends to the object set as its configuration's _appleIDContext.
+@protocol _NSURLSessionAppleIDContext <NSCopying>
+- (id)relevantHTTPStatusCodes; // an NSArray or NSSet of NSNumbers
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task getAppleIDHeadersForResponse:(NSHTTPURLResponse *)response completionHandler:(void (^)(BOOL proceed, NSDictionary *headers))completionHandler;
+@optional
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task getAppleIDRequestOrHeadersForResponse:(NSHTTPURLResponse *)response completionHandler:(_NSURLSessionAppleIDAnswer)completionHandler;
+@end
+
+@interface NSURLSessionConfiguration (CFNAppleID)
+@property (copy) id _appleIDContext;
 @end
 
 __attribute__((visibility("hidden")))
@@ -77,6 +92,8 @@ __attribute__((visibility("hidden")))
     NSLock *_lock;
     NSMutableSet *_tasks;
     NSUInteger _nextTaskIdentifier;
+    // Nil without an Apple ID context, or with one that takes no part.
+    id _appleIDStatusCodes;
 }
 
 - (id)initWithConfiguration:(NSURLSessionConfiguration *)configuration delegate:(id <NSURLSessionDelegate>)delegate delegateQueue:(NSOperationQueue *)queue;
@@ -169,7 +186,17 @@ __attribute__((visibility("hidden")))
     NSURL *_credentialURL;
     _NSURLSessionAuthMethod _credentialMethod;
     NSInteger _authFailureCount;
-    // Counts challenges offered and answered; an answer to an older one is ignored.
+    // The task's copy of the session's context, or nil.
+    id <_NSURLSessionAppleIDContext, NSObject> _appleIDContext;
+    // The fields the context gave for the next or current transfer.
+    NSDictionary *_appleIDHeaders;
+    // They came with the answer to a response, so the transfer starts without asking.
+    BOOL _appleIDHeadersDecided;
+    // The held response is for the context, not for a delegate.
+    BOOL _asksAppleIDContext;
+    // The download task this one loads for, which outlives it. Not retained.
+    NSURLSessionTask *_downloadTask;
+    // Counts questions to a delegate or the context, and their answers; an answer to an older one is ignored.
     NSUInteger _challengeSerial;
     BOOL _sentCredential;
     // libcurl sends a Digest request twice; the first 401 is part of that.
@@ -190,6 +217,9 @@ __attribute__((visibility("hidden")))
 // as its own instead of this task reporting them to the delegate.
 - (NSURLSessionTaskMetrics *)_metrics;
 - (void)_setMetricsReportedByOwner;
+
+// The task that the Apple ID context is told about in place of this one.
+- (void)_setDownloadTask:(NSURLSessionTask *)task;
 
 // The task's body comes from the delegate, not from the request.
 - (void)_setStreamedUploadTask;
