@@ -21,6 +21,7 @@
 #include <CoreFoundation/CFBase.h>
 #include <CoreFoundation/CFNumber.h>
 #include <CFNetwork/CFHTTPAuthentication.h>
+#include <Security/SecureTransport.h>
 #include "CFRuntime.h"
 #include <zlib.h>
 #include <pthread.h>
@@ -177,6 +178,8 @@ struct _CFURLConnection {
     CFMutableArrayRef modes;
 
     z_stream *zStream;
+    // How much of the response body the stream delivered, before any decoding.
+    long long bodyReceived;
     CFAbsoluteTime lastScheduleTime;
     CFAbsoluteTime createdTime;
 };
@@ -1101,6 +1104,7 @@ static RedirectOutcome followRedirect(struct _CFURLConnection *connection, CFURL
     CFRelease(connection->message);
     connection->message = message;
     connection->replacementStream = stream;
+    connection->bodyReceived = 0;
 
     CFOptionFlags flags = kCFStreamEventOpenCompleted |
     kCFStreamEventHasBytesAvailable |
@@ -1119,6 +1123,113 @@ static RedirectOutcome followRedirect(struct _CFURLConnection *connection, CFURL
     CFReadStreamSetClient(stream, flags, readStreamEvent, &clientContext);
     broadcastConnectionState(connection, false);
     return kRedirectFollowed;
+}
+
+// The NSURLErrorDomain code of an error of the HTTP stream.
+static CFIndex URLErrorCodeForStreamError(CFErrorRef streamError) {
+    CFStringRef domain = streamError != NULL ? CFErrorGetDomain(streamError) : NULL;
+    CFIndex code = streamError != NULL ? CFErrorGetCode(streamError) : 0;
+    if (domain == NULL) {
+        return kCFURLErrorUnknown;
+    }
+    if (CFEqual(domain, kCFErrorDomainPOSIX)) {
+        switch (code) {
+            case ETIMEDOUT:
+                return kCFURLErrorTimedOut;
+            case ECONNRESET:
+            case ECONNABORTED:
+            case EPIPE:
+            case ENOTCONN:
+                return kCFURLErrorNetworkConnectionLost;
+            case ENETDOWN:
+            case ENETUNREACH:
+                return kCFURLErrorNotConnectedToInternet;
+            default:
+                return kCFURLErrorCannotConnectToHost;
+        }
+    }
+    if (CFEqual(domain, kCFErrorDomainOSStatus)) {
+        switch (code) {
+            case errSSLXCertChainInvalid:
+                return kCFURLErrorServerCertificateUntrusted;
+            case errSSLUnknownRootCert:
+            case errSSLNoRootCert:
+                return kCFURLErrorServerCertificateHasUnknownRoot;
+            case errSSLCertExpired:
+                return kCFURLErrorServerCertificateHasBadDate;
+            case errSSLCertNotYetValid:
+                return kCFURLErrorServerCertificateNotYetValid;
+            default:
+                return kCFURLErrorSecureConnectionFailed;
+        }
+    }
+    if (CFEqual(domain, kCFErrorDomainCFNetwork)) {
+        // an error of CFNetwork in this range already has the code wanted
+        if (code <= kCFURLErrorUnknown && code >= kCFURLErrorCannotLoadFromNetwork) {
+            return code;
+        }
+        if (code == kCFHostErrorHostNotFound || code == kCFHostErrorUnknown) {
+            return kCFURLErrorCannotFindHost;
+        }
+        if (code == kCFErrorHTTPParseFailure) {
+            return kCFURLErrorCannotParseResponse;
+        }
+        return kCFURLErrorNetworkConnectionLost;
+    }
+    return kCFURLErrorUnknown;
+}
+
+// A load whose network connection cannot be made, or breaks, fails with an error of NSURLErrorDomain that names the
+// URL and has the error of the stream, if there is one, as the underlying error.
+static void connectionNetworkFailed(struct _CFURLConnection *connection, CFIndex code, CFErrorRef streamError) {
+    CFMutableDictionaryRef information = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    CFURLRef url = CFURLRequestGetURL(connection->request);
+    if (url != NULL) {
+        CFDictionarySetValue(information, kCFURLErrorFailingURLErrorKey, url);
+        CFDictionarySetValue(information, kCFURLErrorFailingURLStringErrorKey, CFURLGetString(url));
+    }
+    if (streamError != NULL) {
+        CFDictionarySetValue(information, kCFErrorUnderlyingErrorKey, streamError);
+    }
+    CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, ErrorDomain, code, information);
+    CFRelease(information);
+    connectionFailed(connection, error);
+    CFRelease(error);
+}
+
+// Whether the stream ended before the response body had the length its Content-Length field tells (RFC 9112, 6.3 and 8).
+static Boolean bodyIsIncomplete(struct _CFURLConnection *connection) {
+    CFHTTPMessageRef message = connection->response != NULL ? CFURLResponseGetHTTPResponse(connection->response) : NULL;
+    CFIndex status = message != NULL ? CFHTTPMessageGetResponseStatusCode(message) : 0;
+    if (status < 200 || status == 204 || status == 304) {
+        return false;
+    }
+    CFStringRef method = connection->message != NULL ? CFHTTPMessageCopyRequestMethod(connection->message) : NULL;
+    if (method != NULL) {
+        Boolean isHead = CFStringCompare(method, CFSTR("HEAD"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+        CFRelease(method);
+        if (isHead) {
+            return false;
+        }
+    }
+    CFStringRef coding = CFHTTPMessageCopyHeaderFieldValue(message, CFSTR("Transfer-Encoding"));
+    if (coding != NULL) {
+        CFRelease(coding);
+        return false;
+    }
+    CFStringRef value = CFHTTPMessageCopyHeaderFieldValue(message, CFSTR("Content-Length"));
+    if (value == NULL) {
+        return false;
+    }
+    char text[32], *end;
+    Boolean incomplete = false;
+    if (CFStringGetCString(value, text, sizeof(text), kCFStringEncodingASCII)) {
+        long long length = strtoll(text, &end, 10);
+        incomplete = end != text && *end == 0 && connection->bodyReceived < length;
+    }
+    CFRelease(value);
+    return incomplete;
 }
 
 static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void *clientCallBackInfo) {
@@ -1195,7 +1306,8 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
                 data = CFDataCreate(kCFAllocatorDefault, buffer, length);
             }
 
-            if (length) {
+            if (length > 0) {
+                connection->bodyReceived += length;
                 /* Only gzip and deflate bodies are decoded. Any other Content-Encoding value is delivered
                  * as received instead of failing the load with kCFURLErrorCannotDecodeRawData. */
                 if (connection->contentEncoding == kContentEncodingGZIP ||
@@ -1214,13 +1326,17 @@ static void readStreamEvent(CFReadStreamRef stream, CFStreamEventType type, void
         }
         case kCFStreamEventErrorOccurred: {
             CFErrorRef error = CFReadStreamCopyError(stream);
-            connectionFailed(connection, error);
+            connectionNetworkFailed(connection, URLErrorCodeForStreamError(error), error);
             if (error) {
                 CFRelease(error);
             }
             break;
         }
         case kCFStreamEventEndEncountered:
+            if (bodyIsIncomplete(connection)) {
+                connectionNetworkFailed(connection, kCFURLErrorNetworkConnectionLost, NULL);
+                break;
+            }
             connectionFinished(connection);
             break;
     }

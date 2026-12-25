@@ -51,7 +51,7 @@
 #include <arpa/inet.h>
 #endif
 
-const CFStringRef kCFErrorDomainCFNetwork = CFSTR("com.apple.cfnetwork");
+const CFStringRef kCFErrorDomainCFNetwork = CFSTR("kCFErrorDomainCFNetwork");
 const CFStringRef kCFErrorDomainWinSock = CFSTR("com.windows.sock");
 
 const CFStringRef kCFURLErrorFailingURLErrorKey = CFSTR("NSErrorFailingURLKey");

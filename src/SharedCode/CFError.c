@@ -3,9 +3,15 @@
 //  CFNetwork
 //
 //  Copyright (c) 2014 Apportable. All rights reserved.
+//  Copyright (C) 2026 Lubos Dolezel
 //
 
+// The error of a stream as a CFError and as a CFStreamError. CoreFoundation's streams call these two functions.
+
 #include <CoreFoundation/CFError.h>
+#include <CoreFoundation/CFNumber.h>
+#include <CoreFoundation/CFString.h>
+#include <CFNetwork/CFNetworkErrors.h>
 #include "CFHost.h"
 #include "CFHTTPStream.h"
 #include "CFFTPStream.h"
@@ -14,78 +20,90 @@
 #include "CFSocketStream.h"
 #include "CFNetworkInternal.h"
 
-static const CFStringRef CFStreamErrorDomainPOSIX = CFSTR("POSIX");
-static const CFStringRef CFStreamErrorDomainFTP = CFSTR("FTP");
-static const CFStringRef CFStreamErrorDomainNetDB = CFSTR("NetDB");
-static const CFStringRef CFStreamErrorDomainSystemConfiguration = CFSTR("SystemConfiguration");
-static const CFStringRef CFStreamErrorDomainHTTP = CFSTR("HTTP");
-static const CFStringRef CFStreamErrorDomainMach = CFSTR("Mach");
-static const CFStringRef CFStreamErrorDomainNetServices = CFSTR("NetServices");
-static const CFStringRef CFStreamErrorDomainSOCKS = CFSTR("SOCKS");
-static const CFStringRef CFStreamErrorDomainSSL = CFSTR("SSL");
-static const CFStringRef CFStreamErrorDomainMacOSStatus = CFSTR("MacOSStatus");
-static const CFStringRef CFStreamErrorDomainCustom = CFSTR("Custom");
+// The original CFStreamError, in the user info of the CFError made from it (macOS uses the same keys).
+#define STREAM_ERROR_DOMAIN_KEY CFSTR("_kCFStreamErrorDomainKey")
+#define STREAM_ERROR_CODE_KEY CFSTR("_kCFStreamErrorCodeKey")
+
+static void setNumber(CFMutableDictionaryRef dictionary, CFStringRef key, CFIndex number) {
+    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberCFIndexType, &number);
+    CFDictionarySetValue(dictionary, key, value);
+    CFRelease(value);
+}
+
+static Boolean getNumber(CFDictionaryRef dictionary, CFStringRef key, CFIndex *number) {
+    CFTypeRef value = CFDictionaryGetValue(dictionary, key);
+    return value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()
+        && CFNumberGetValue((CFNumberRef)value, kCFNumberCFIndexType, number);
+}
+
+static CFIndex codeForHTTPStreamError(SInt32 error) {
+    switch (error) {
+        case kCFStreamErrorHTTPParseFailure:
+            return kCFErrorHTTPParseFailure;
+        case kCFStreamErrorHTTPRedirectionLoop:
+            return kCFErrorHTTPRedirectionLoopDetected;
+        case kCFStreamErrorHTTPBadURL:
+            return kCFErrorHTTPBadURL;
+        case kCFStreamErrorHTTPAuthenticationTypeUnsupported:
+            return kCFErrorHTTPAuthenticationTypeUnsupported;
+        case kCFStreamErrorHTTPAuthenticationBadUserName:
+        case kCFStreamErrorHTTPAuthenticationBadPassword:
+            return kCFErrorHTTPBadCredentials;
+        default:
+            return error;
+    }
+}
 
 extern CFErrorRef _CFErrorCreateWithStreamError(CFAllocatorRef allocator, CFStreamError *err);
 CFErrorRef _CFErrorCreateWithStreamError(CFAllocatorRef allocator, CFStreamError *err) {
-    CFStringRef domain = NULL;
+    CFStringRef domain = kCFErrorDomainCFNetwork;
+    CFIndex code = err->error;
+    CFMutableDictionaryRef information = CFDictionaryCreateMutable(allocator, 0, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+
+    setNumber(information, STREAM_ERROR_DOMAIN_KEY, err->domain);
+    setNumber(information, STREAM_ERROR_CODE_KEY, err->error);
 
     if (err->domain == kCFStreamErrorDomainPOSIX) {
-        domain = CFStreamErrorDomainPOSIX;
-    } else if (err->domain == kCFStreamErrorDomainFTP) {
-        domain = CFStreamErrorDomainFTP;
-    } else if (err->domain == kCFStreamErrorDomainNetDB) {
-        domain = CFStreamErrorDomainNetDB;
-    } else if (err->domain == kCFStreamErrorDomainSystemConfiguration) {
-        domain = CFStreamErrorDomainSystemConfiguration;
-    } else if (err->domain == kCFStreamErrorDomainHTTP) {
-        domain = CFStreamErrorDomainHTTP;
+        domain = kCFErrorDomainPOSIX;
+    } else if (err->domain == kCFStreamErrorDomainMacOSStatus || err->domain == kCFStreamErrorDomainSSL) {
+        domain = kCFErrorDomainOSStatus;
     } else if (err->domain == kCFStreamErrorDomainMach) {
-        domain = CFStreamErrorDomainMach;
-    } else if (err->domain == kCFStreamErrorDomainNetServices) {
-        domain = CFStreamErrorDomainNetServices;
-    } else if (err->domain == kCFStreamErrorDomainSOCKS) {
-        domain = CFStreamErrorDomainSOCKS;
-    } else if (err->domain == kCFStreamErrorDomainSSL) {
-        domain = CFStreamErrorDomainSSL;
-    } else if (err->domain == kCFStreamErrorDomainMacOSStatus) {
-        domain = CFStreamErrorDomainMacOSStatus;
-    } else if (err->domain == kCFStreamErrorDomainCustom) {
-        domain = CFStreamErrorDomainCustom;
-    } else {
-        domain = CFSTR("Unknown");
+        domain = kCFErrorDomainMach;
+    } else if (err->domain == kCFStreamErrorDomainNetDB) {
+        // documented: the getaddrinfo() error is under kCFGetAddrInfoFailureKey
+        code = kCFHostErrorUnknown;
+        setNumber(information, kCFGetAddrInfoFailureKey, err->error);
+    } else if (err->domain == kCFStreamErrorDomainHTTP) {
+        code = codeForHTTPStreamError(err->error);
     }
 
-    return CFErrorCreate(allocator, domain, err->error, NULL);
+    CFErrorRef result = CFErrorCreate(allocator, domain, code, information);
+    CFRelease(information);
+    return result;
 }
 
 extern CFStreamError _CFStreamErrorFromCFError(CFErrorRef err);
 CFStreamError _CFStreamErrorFromCFError(CFErrorRef err) {
-    CFStreamError error = { 0, 0 };
-    error.error = CFErrorGetCode(err);
+    CFStreamError error = { kCFStreamErrorDomainCustom, (SInt32)CFErrorGetCode(err) };
     CFStringRef domain = CFErrorGetDomain(err);
-    if (CFStringCompare(domain, CFStreamErrorDomainPOSIX, 0)) {
+    CFDictionaryRef information = CFErrorCopyUserInfo(err);
+    CFIndex streamDomain, streamCode;
+    Boolean original = information != NULL && getNumber(information, STREAM_ERROR_DOMAIN_KEY, &streamDomain)
+        && getNumber(information, STREAM_ERROR_CODE_KEY, &streamCode);
+
+    if (original) {
+        error.domain = streamDomain;
+        error.error = (SInt32)streamCode;
+    } else if (CFEqual(domain, kCFErrorDomainPOSIX)) {
         error.domain = kCFStreamErrorDomainPOSIX;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainFTP, 0)) {
-        error.domain = kCFStreamErrorDomainFTP;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainNetDB, 0)) {
-        error.domain = kCFStreamErrorDomainNetDB;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainSystemConfiguration, 0)) {
-        error.domain = kCFStreamErrorDomainSystemConfiguration;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainHTTP, 0)) {
-        error.domain = kCFStreamErrorDomainHTTP;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainMach, 0)) {
-        error.domain = kCFStreamErrorDomainMach;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainNetServices, 0)) {
-        error.domain = kCFStreamErrorDomainNetServices;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainSOCKS, 0)) {
-        error.domain = kCFStreamErrorDomainSOCKS;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainSSL, 0)) {
-        error.domain = kCFStreamErrorDomainSSL;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainMacOSStatus, 0)) {
+    } else if (CFEqual(domain, kCFErrorDomainOSStatus)) {
         error.domain = kCFStreamErrorDomainMacOSStatus;
-    } else if (CFStringCompare(domain, CFStreamErrorDomainCustom, 0)) {
-        error.domain = kCFStreamErrorDomainCustom;
+    } else if (CFEqual(domain, kCFErrorDomainMach)) {
+        error.domain = kCFStreamErrorDomainMach;
+    }
+    if (information != NULL) {
+        CFRelease(information);
     }
     return error;
 }
