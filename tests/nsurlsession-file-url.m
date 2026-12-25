@@ -98,6 +98,20 @@ int main(void)
 		withHandler([NSURL fileURLWithPath:NSTemporaryDirectory()], &data, &response, &error);
 		report("a directory", data == nil && [error code] == NSURLErrorFileIsDirectory);
 
+		// a request with a timeout of 0 loads too, through either interface
+		NSMutableURLRequest *untimed = [NSMutableURLRequest requestWithURL:file];
+		[untimed setTimeoutInterval:0];
+		NSURLResponse *syncResponse = nil;
+		data = [NSURLConnection sendSynchronousRequest:untimed returningResponse:&syncResponse error:&error];
+		report("timeout 0: synchronous NSURLConnection", [data isEqualToData:contents] && syncResponse != nil);
+		__block BOOL done = NO;
+		__block NSData *sessionData = nil;
+		[[[NSURLSession sharedSession] dataTaskWithRequest:untimed completionHandler:^(NSData *a, NSURLResponse *b, NSError *c) {
+			sessionData = [a retain];
+			done = YES;
+		}] resume];
+		report("timeout 0: NSURLSession", spinUntil((BOOL *)&done) && [sessionData isEqualToData:contents]);
+
 		for (int cancel = 0; cancel < 2; cancel++) {
 			Delegate *delegate = [[Delegate alloc] init];
 			delegate->cancel = cancel;
