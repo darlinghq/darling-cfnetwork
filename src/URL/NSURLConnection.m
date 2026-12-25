@@ -32,6 +32,10 @@
 #include <dispatch/dispatch.h>
 #include <pthread.h>
 
+@interface NSObject (NSURLConnectionDataLengthDelegate)
+- (void)connection:(NSURLConnection *)connection didReceiveData:(NSData *)data lengthReceived:(long long)lengthReceived;
+@end
+
 #if !__BLOCKS__
 #define __block
 #endif
@@ -43,13 +47,52 @@
 @implementation NSURLConnectionInternal
 
 #if __BLOCKS__
+// A connection with a delegate queue calls its delegate one message at a time and in order, even on a queue that
+// runs several operations at once: the next call is put on the queue once the previous one returned (observed on
+// macOS 10.14.4, tests/nsurlconnection-delegate-queue-serial.m). WebKit's resource loader relies on it: its
+// delegate drops data that comes before the response.
+- (void)_addDelegateOperation:(NSOperation *)operation
+{
+    BOOL submit;
+    @synchronized (self) {
+        if (_pendingDelegateOperations == nil) {
+            _pendingDelegateOperations = [[NSMutableArray alloc] init];
+        }
+        [_pendingDelegateOperations addObject:operation];
+        submit = !_delegateOperationQueued;
+        _delegateOperationQueued = YES;
+    }
+    if (submit) {
+        [self _submitNextDelegateOperation];
+    }
+}
+
+- (void)_submitNextDelegateOperation
+{
+    NSOperation *next;
+    @synchronized (self) {
+        if ([_pendingDelegateOperations count] == 0) {
+            _delegateOperationQueued = NO;
+            return;
+        }
+        next = [[_pendingDelegateOperations objectAtIndex:0] retain];
+        [_pendingDelegateOperations removeObjectAtIndex:0];
+    }
+    // The completion block keeps the connection alive until it submitted the next call.
+    [next setCompletionBlock:^{
+        [self _submitNextDelegateOperation];
+    }];
+    [_delegateQueue addOperation:next];
+    [next release];
+}
+
 - (void)_callBlock:(void(^)(void))block async:(BOOL)async
 {
     if (_delegateQueue == nil) {
         block();
     } else {
         NSBlockOperation *operation = [NSBlockOperation blockOperationWithBlock:block];
-        [_delegateQueue addOperation:operation];
+        [self _addDelegateOperation:operation];
         if (!async) {
             [operation waitUntilFinished];
         }
@@ -88,7 +131,7 @@ static Boolean canAuth(const void *info, CFURLProtectionSpaceRef cfspace)
         canAuthBlock();
     } else {
         NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:canAuthBlock];
-        [connectionInternal->_delegateQueue addOperation:op];
+        [connectionInternal _addDelegateOperation:op];
         [op waitUntilFinished];
     }
 #else
@@ -117,7 +160,7 @@ static void cancelledAuthChallenge(const void *info, CFURLAuthChallengeRef cfcha
     if (connectionInternal->_delegateQueue == nil) {
         cancelBlock();
     } else {
-        [connectionInternal->_delegateQueue addOperationWithBlock:cancelBlock];
+        [connectionInternal _addDelegateOperation:[NSBlockOperation blockOperationWithBlock:cancelBlock]];
     }
 #else
     }
@@ -143,7 +186,7 @@ static void failed(const void *info, CFErrorRef cferror)
     if (connectionInternal->_delegateQueue == nil) {
         failBlock();
     } else {
-        [connectionInternal->_delegateQueue addOperationWithBlock:failBlock];
+        [connectionInternal _addDelegateOperation:[NSBlockOperation blockOperationWithBlock:failBlock]];
     }
 #else
     }
@@ -175,7 +218,7 @@ static void receivedAuthChallenge(const void *info, CFURLAuthChallengeRef cfchal
     if (connectionInternal->_delegateQueue == nil) {
         receiveBlock();
     } else {
-        [connectionInternal->_delegateQueue addOperationWithBlock:receiveBlock];
+        [connectionInternal _addDelegateOperation:[NSBlockOperation blockOperationWithBlock:receiveBlock]];
     }
 #else
     }
@@ -202,7 +245,7 @@ static void sendRequestForAuthChallenge(const void *info, CFURLAuthChallengeRef 
     if (connectionInternal->_delegateQueue == nil) {
         sendBlock();
     } else {
-        [connectionInternal->_delegateQueue addOperationWithBlock:sendBlock];
+        [connectionInternal _addDelegateOperation:[NSBlockOperation blockOperationWithBlock:sendBlock]];
     }
 #else
     }
@@ -230,7 +273,7 @@ static Boolean useCredentialStorage(const void *info)
         storeBlock();
     } else {
         NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:storeBlock];
-        [connectionInternal->_delegateQueue addOperation:op];
+        [connectionInternal _addDelegateOperation:op];
         [op waitUntilFinished];
     }
 #else
@@ -263,7 +306,7 @@ static CFURLRequestRef redirect(const void *info, CFURLRequestRef request, CFURL
         redirectBlock();
     } else {
         NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:redirectBlock];
-        [connectionInternal->_delegateQueue addOperation:op];
+        [connectionInternal _addDelegateOperation:op];
         [op waitUntilFinished];
     }
 #else
@@ -301,11 +344,31 @@ static void response(const void *info, CFURLResponseRef response) {
     if (connectionInternal->_delegateQueue == nil) {
         responseBlock();
     } else {
-        [connectionInternal->_delegateQueue addOperationWithBlock:responseBlock];
+        [connectionInternal _addDelegateOperation:[NSBlockOperation blockOperationWithBlock:responseBlock]];
     }
 #else
     }
 #endif
+}
+
+// QUIRK: a delegate that implements the private -connection:didReceiveData:lengthReceived: gets each piece of data
+// through it, and not through -connection:didReceiveData: even when it implements that too; lengthReceived is the
+// length of the piece. WebKit's resource loader implements only this method. Not documented. Evidence: black-box
+// observation on macOS 10.14.4 (x86_64), file: and data: URLs (tier 2).
+// Test: tests/nsurlconnection-data-length-received.m
+void __NSURLConnectionDeliverData(id delegate, NSURLConnection *connection, NSData *data)
+{
+    if ([delegate respondsToSelector:@selector(connection:didReceiveData:lengthReceived:)]) {
+        [delegate connection:connection didReceiveData:data lengthReceived:(long long)[data length]];
+    } else if ([delegate respondsToSelector:@selector(connection:didReceiveData:)]) {
+        [delegate connection:connection didReceiveData:data];
+    }
+}
+
+BOOL __NSURLConnectionDelegateTakesData(id delegate)
+{
+    return [delegate respondsToSelector:@selector(connection:didReceiveData:lengthReceived:)]
+        || [delegate respondsToSelector:@selector(connection:didReceiveData:)];
 }
 
 static void data(const void *info, CFDataRef cfdata) {
@@ -320,13 +383,13 @@ static void data(const void *info, CFDataRef cfdata) {
 #else
     { // delegate queues are a Mac OS X 10.7 addition: the delegate is called right away
 #endif
-        [connectionInternal->_delegate connection:connectionInternal->_connection didReceiveData:(NSData *)data];
+        __NSURLConnectionDeliverData(connectionInternal->_delegate, connectionInternal->_connection, data);
 #if __BLOCKS__
     };
     if (connectionInternal->_delegateQueue == nil) {
         dataBlock();
     } else {
-        [connectionInternal->_delegateQueue addOperationWithBlock:dataBlock];
+        [connectionInternal _addDelegateOperation:[NSBlockOperation blockOperationWithBlock:dataBlock]];
     }
 #else
     }
@@ -354,7 +417,7 @@ static CFReadStreamRef newBodyStream(const void *info, CFURLRequestRef request) 
         newBodyStreamBlock();
     } else {
         NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:newBodyStreamBlock];
-        [connectionInternal->_delegateQueue addOperation:op];
+        [connectionInternal _addDelegateOperation:op];
         [op waitUntilFinished];
     }
 #else
@@ -392,7 +455,7 @@ static void sent(const void *info, CFIndex bytesWritten, CFIndex totalBytesWritt
     if (connectionInternal->_delegateQueue == nil) {
         sentBlock();
     } else {
-        [connectionInternal->_delegateQueue addOperationWithBlock:sentBlock];
+        [connectionInternal _addDelegateOperation:[NSBlockOperation blockOperationWithBlock:sentBlock]];
     }
 #else
     }
@@ -416,7 +479,7 @@ static void finished(const void *info) {
     if (connectionInternal->_delegateQueue == nil) {
         finishedBlock();
     } else {
-        [connectionInternal->_delegateQueue addOperationWithBlock:finishedBlock];
+        [connectionInternal _addDelegateOperation:[NSBlockOperation blockOperationWithBlock:finishedBlock]];
     }
 #else
     }
@@ -510,7 +573,7 @@ static CFCachedURLResponseRef cache(const void *info, CFCachedURLResponseRef cac
         {
             handler.response = &response;
         }
-        if ([_delegate respondsToSelector:@selector(connection:didReceiveData:)])
+        if (__NSURLConnectionDelegateTakesData(_delegate))
         {
             handler.data = &data;
         }
@@ -560,6 +623,7 @@ static CFCachedURLResponseRef cache(const void *info, CFCachedURLResponseRef cac
 
 - (void)dealloc
 {
+    [_pendingDelegateOperations release];
     [_originalRequest release];
     [_protocol release];
     CFRelease(_cfurlconnection);
