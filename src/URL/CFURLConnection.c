@@ -1549,6 +1549,11 @@ Boolean CFURLConnectionSendSynchronousRequest(CFURLRequestRef request, CFDataRef
     CFURLConnectionRef connection = CFURLConnectionCreate(kCFAllocatorDefault, request, &ctx);
     CFRunLoopRef rl = CFRunLoopGetCurrent();
     CFTimeInterval timeout = CFURLRequestGetTimeout(request);
+    // A request with a timeout of 0 still loads (observed on macOS 26.7.3);
+    // give it the default one.
+    if (!(timeout > 0)) {
+        timeout = 60;
+    }
     CFURLConnectionScheduleWithRunLoop(connection, rl, _kCFURLConnectionPrivateRunLoopMode);
     CFURLConnectionSetHandler(connection, &handler);
     CFURLConnectionStart(connection);
