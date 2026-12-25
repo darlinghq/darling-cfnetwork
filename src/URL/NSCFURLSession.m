@@ -17,7 +17,9 @@
 #import <CFNetwork/CFNSURLConnection.h>
 
 #import <Foundation/NSArray.h>
+#import <Foundation/NSAutoreleasePool.h>
 #import <Foundation/NSURLAuthenticationChallenge.h>
+#import <Foundation/NSURLConnection.h>
 #import <Foundation/NSURLCredential.h>
 #import <Foundation/NSURLCredentialStorage.h>
 #import <Foundation/NSURLProtectionSpace.h>
@@ -969,6 +971,11 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
     NSURL *url = [request URL];
     NSString *scheme = [[url scheme] lowercaseString];
+    if ([scheme isEqualToString:@"file"])
+    {
+        [self _startLocalTransferWithRequest:request];
+        return;
+    }
     if (!([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]))
     {
         [self _finishWithError:[self _errorWithCode:NSURLErrorUnsupportedURL description:@"unsupported URL"]];
@@ -1016,6 +1023,46 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
             });
         }];
     }];
+}
+
+// file: URLs are loaded by NSURLConnection, which also makes their errors;
+// the result goes to the task as an HTTP response and body do.
+- (void)_startLocalTransferWithRequest:(NSURLRequest *)request
+{
+    _sendsStream = NO;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSURLResponse *response = nil;
+        NSError *error = nil;
+        NSData *body = [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
+        _NSURLSessionCurlPerform(^{
+            [self _localTransferDidLoad:body response:response error:error];
+        });
+        [pool drain];
+    });
+}
+
+- (void)_localTransferDidLoad:(NSData *)body response:(NSURLResponse *)response error:(NSError *)error
+{
+    if (_finished)
+        return;
+    if (body == nil || response == nil)
+    {
+        NSInteger code = error != nil ? [error code] : NSURLErrorUnknown;
+        [self _finishWithError:[self _errorWithCode:code description:[error localizedDescription]]];
+        return;
+    }
+    [self _deliverResponse:response];
+    // Delivered when the transfer ends, after the delegate has allowed the response.
+    if ([body length] != 0)
+        _redirectBody = [[NSMutableData alloc] initWithData:body];
+    if (_awaitingDisposition)
+    {
+        _transferDoneWhileAwaiting = YES;
+        _doneCode = CURLE_OK;
+        return;
+    }
+    [self _transferDoneWithCode:CURLE_OK];
 }
 
 - (void)_sendRequest:(NSURLRequest *)request withBodyStream:(NSInputStream *)stream
@@ -1645,7 +1692,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     }
     if (_redirectBody != nil)
     {
-        // The body of a redirect or challenge the delegate declined.
+        // The body of a redirect or challenge the delegate declined, or of a
+        // local load.
         NSData *body = [_redirectBody autorelease];
         _redirectBody = nil;
         [self _deliverData:body];
