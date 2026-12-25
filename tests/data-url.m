@@ -3,14 +3,14 @@
 // Guest test: NSURLConnection, NSURLSession and NSData load data: URLs (RFC 2397). The expected values, those
 // that differ from the RFC included, were observed on macOS 10.14.4 and 26.7.3 (x86_64) with the same inputs.
 //
-// CFLAGS: -framework Foundation -fblocks
+// CFLAGS: -framework Foundation -framework CFNetwork -fblocks
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <string.h>
 
 static int failures;
 
-static void check(const char *url, const char *name, BOOL ok)
+static void expect(const char *url, const char *name, BOOL ok)
 {
 	if (!ok) {
 		printf("FAIL: %s: %s\n", url, name);
@@ -142,31 +142,31 @@ static const struct expected cases[] = {
 	BAD("data:;base64,YQ==%00"),
 };
 
-static void verify(const struct expected *e, const char *api, NSData *data, NSURLResponse *response, NSError *error)
+static void compare(const struct expected *e, const char *api, NSData *data, NSURLResponse *response, NSError *error)
 {
 	char what[64];
-#define CHECK(name, c) do { snprintf(what, sizeof(what), "%s: %s", api, name); check(e->url, what, c); } while (0)
+#define EXPECT(name, c) do { snprintf(what, sizeof(what), "%s: %s", api, name); expect(e->url, what, c); } while (0)
 	if (e->mimeType == NULL) {
-		CHECK("error", [[error domain] isEqualToString:(NSString *)kCFErrorDomainCFNetwork] && [error code] == -10);
-		CHECK("no response", response == nil);
-		CHECK("no data", [data length] == 0);
+		EXPECT("error", [[error domain] isEqualToString:(NSString *)kCFErrorDomainCFNetwork] && [error code] == -10);
+		EXPECT("no response", response == nil);
+		EXPECT("no data", [data length] == 0);
 		return;
 	}
-	CHECK("no error", error == nil);
-	CHECK("class", response != nil && ![response isKindOfClass:[NSHTTPURLResponse class]]);
-	CHECK("MIME type", [[response MIMEType] isEqualToString:[NSString stringWithUTF8String:e->mimeType]]);
-	CHECK("encoding name", e->encoding
+	EXPECT("no error", error == nil);
+	EXPECT("class", response != nil && ![response isKindOfClass:[NSHTTPURLResponse class]]);
+	EXPECT("MIME type", [[response MIMEType] isEqualToString:[NSString stringWithUTF8String:e->mimeType]]);
+	EXPECT("encoding name", e->encoding
 		? [[response textEncodingName] isEqualToString:[NSString stringWithUTF8String:e->encoding]]
 		: [response textEncodingName] == nil);
-	CHECK("length", [response expectedContentLength] == e->length);
-	CHECK("data", data != nil && [data isEqualToData:[NSData dataWithBytes:e->bytes length:e->length]]);
-#undef CHECK
+	EXPECT("length", [response expectedContentLength] == e->length);
+	EXPECT("data", data != nil && [data isEqualToData:[NSData dataWithBytes:e->bytes length:e->length]]);
+#undef EXPECT
 }
 
 static void loadAll(const struct expected *e)
 {
 	NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:e->url]];
-	check(e->url, "NSURL", url != nil);
+	expect(e->url, "NSURL", url != nil);
 	if (url == nil)
 		return;
 	NSURLRequest *request = [NSURLRequest requestWithURL:url];
@@ -175,13 +175,13 @@ static void loadAll(const struct expected *e)
 	NSURLResponse *response = nil;
 	NSError *error = nil;
 	NSData *data = [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
-	verify(e, "synchronous NSURLConnection", data, response, error);
+	compare(e, "synchronous NSURLConnection", data, response, error);
 
 	Recorder *connection = [[[Recorder alloc] init] autorelease];
 	[NSURLConnection connectionWithRequest:request delegate:connection];
-	check(e->url, "NSURLConnection ends", spinUntil(&connection->done));
-	check(e->url, "NSURLConnection: order", [connection->events isEqualToString:[NSString stringWithUTF8String:order]]);
-	verify(e, "NSURLConnection", connection->data, connection->response, connection->error);
+	expect(e->url, "NSURLConnection ends", spinUntil(&connection->done));
+	expect(e->url, "NSURLConnection: order", [connection->events isEqualToString:[NSString stringWithUTF8String:order]]);
+	compare(e, "NSURLConnection", connection->data, connection->response, connection->error);
 
 	__block volatile BOOL done = NO;
 	__block NSData *body = nil;
@@ -193,16 +193,16 @@ static void loadAll(const struct expected *e)
 		handlerError = [failure retain];
 		done = YES;
 	}] resume];
-	check(e->url, "the completion handler is called", spinUntil(&done));
-	verify(e, "NSURLSession completion handler", body, handlerResponse, handlerError);
+	expect(e->url, "the completion handler is called", spinUntil(&done));
+	compare(e, "NSURLSession completion handler", body, handlerResponse, handlerError);
 
 	Recorder *task = [[[Recorder alloc] init] autorelease];
 	NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]
 		delegate:task delegateQueue:[NSOperationQueue mainQueue]];
 	[[session dataTaskWithURL:url] resume];
-	check(e->url, "the task completes", spinUntil(&task->done));
-	check(e->url, "NSURLSession delegate: order", [task->events isEqualToString:[NSString stringWithUTF8String:order]]);
-	verify(e, "NSURLSession delegate", task->data, task->response, task->error);
+	expect(e->url, "the task completes", spinUntil(&task->done));
+	expect(e->url, "NSURLSession delegate: order", [task->events isEqualToString:[NSString stringWithUTF8String:order]]);
+	compare(e, "NSURLSession delegate", task->data, task->response, task->error);
 	[session finishTasksAndInvalidate];
 }
 
@@ -222,7 +222,7 @@ int main(void)
 		for (int i = 0; i < 40; i++) {
 			@autoreleasepool {
 				NSData *d = [NSData dataWithContentsOfURL:[NSURL URLWithString:big]];
-				check("data:, with 100000 bytes", "NSData", [d length] == 100000);
+				expect("data:, with 100000 bytes", "NSData", [d length] == 100000);
 			}
 		}
 
@@ -230,8 +230,8 @@ int main(void)
 		NSMutableURLRequest *post = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"data:,x"]];
 		[post setHTTPMethod:@"HEAD"];
 		NSData *d = [NSURLConnection sendSynchronousRequest:post returningResponse:NULL error:NULL];
-		check("data:,x", "HEAD", [d length] == 1);
-		check("data:;charset=utf-8,%C3%A9", "NSString", [[NSString stringWithContentsOfURL:
+		expect("data:,x", "HEAD", [d length] == 1);
+		expect("data:;charset=utf-8,%C3%A9", "NSString", [[NSString stringWithContentsOfURL:
 			[NSURL URLWithString:@"data:;charset=utf-8,%C3%A9"] usedEncoding:NULL error:NULL] isEqualToString:
 			[NSString stringWithUTF8String:"\xc3\xa9"]]);
 

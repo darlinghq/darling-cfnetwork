@@ -791,17 +791,8 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
                                  ConnectionEventType type, CFTypeRef payload) {
     assert(!connection->finished);
 
-    OSSpinLockLock(&connection->eventsLock);
-    if (!connection->events) {
-        connection->events = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
-    }
-    ConnectionEvent *event = connectionEventAllocate(type, payload);
-    CFArrayAppendValue(connection->events, event);
-    CFRelease(event);
-    OSSpinLockUnlock(&connection->eventsLock);
-
-    signalConnectionSource(connection);
-
+    // Before the event is queued: the client's thread may deliver it at once and then ask for the
+    // connection's response or error.
     switch (type) {
         case kConnectionEventGotResponse: {
             assert(!connection->response);
@@ -820,6 +811,17 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
             break;
         }
     }
+
+    OSSpinLockLock(&connection->eventsLock);
+    if (!connection->events) {
+        connection->events = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    }
+    ConnectionEvent *event = connectionEventAllocate(type, payload);
+    CFArrayAppendValue(connection->events, event);
+    CFRelease(event);
+    OSSpinLockUnlock(&connection->eventsLock);
+
+    signalConnectionSource(connection);
 
     if (type & kConnectionEventFinishedBit) {
         connection->finished = true;
