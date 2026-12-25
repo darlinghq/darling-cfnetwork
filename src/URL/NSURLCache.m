@@ -62,8 +62,6 @@ static NSUInteger NSURLCacheDefaultDiskCapacity = kCFURLCacheDefaultDiskCapacity
 
 - (id)_initWithCFCachedURLResponse:(CFCachedURLResponseRef)cachedResponse
 {
-    NSAssert([self class] == [NSCachedURLResponse class], @"Subclassing of NSCachedURLResponse is not supported");
-
     if (!cachedResponse)
     {
         [self release];
