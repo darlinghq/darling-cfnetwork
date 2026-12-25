@@ -343,7 +343,15 @@ UInt8 *_CFURLPortionForRequest(CFAllocatorRef alloc, CFURLRef url, Boolean useCo
         CFURLGetBytes(absURL, (*buf)+1, length);
     }
     urlBytes = (*buf)+1;
-    
+
+    // A URL without a hierarchy (data:, mailto:, urn:) has no path to find in it: macOS puts the whole
+    // string in the request line, with its fragment
+    if (!CFURLCanBeDecomposed(absURL)) {
+        urlBytes[length] = '\0';
+        CFRelease(absURL);
+        return urlBytes;
+    }
+
     if (!useCompleteURL) {
         // First byte is the byte of the path....
         CFRange pathWithSeparators;
