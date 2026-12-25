@@ -15,6 +15,7 @@
 #import <objc/runtime.h>
 #import <Foundation/NSURL.h>
 #import <Foundation/NSArray.h>
+#import <Foundation/NSLegacyIvarAccess.h>
 
 static NSMutableArray *sRegisteredClasses = nil;
 
@@ -175,34 +176,35 @@ static NSMutableArray *sRegisteredClasses = nil;
     self = [super init];
     if (self != nil)
     {
-        _request = [request retain];
-        _cachedResponse = [cachedResponse retain];
-        _client = [client retain];
+        NS_EXTRA(NSURLProtocol, self)->_request = [request retain];
+        NS_EXTRA(NSURLProtocol, self)->_cachedResponse = [cachedResponse retain];
+        NS_EXTRA(NSURLProtocol, self)->_client = [client retain];
     }
     return self;
 }
 
 - (void)dealloc
 {
-    [_client release];
-    [_cachedResponse release];
-    [_request release];
+    [NS_EXTRA(NSURLProtocol, self)->_client release];
+    [NS_EXTRA(NSURLProtocol, self)->_cachedResponse release];
+    [NS_EXTRA(NSURLProtocol, self)->_request release];
+    NS_EXTRA_FREE(NSURLProtocol, self);
     [super dealloc];
 }
 
 - (id <NSURLProtocolClient>)client
 {
-    return _client;
+    return NS_EXTRA(NSURLProtocol, self)->_client;
 }
 
 - (NSURLRequest *)request
 {
-    return _request;
+    return NS_EXTRA(NSURLProtocol, self)->_request;
 }
 
 - (NSCachedURLResponse *)cachedResponse
 {
-    return _cachedResponse;
+    return NS_EXTRA(NSURLProtocol, self)->_cachedResponse;
 }
 
 - (void)startLoading
