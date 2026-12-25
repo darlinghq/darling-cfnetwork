@@ -445,6 +445,7 @@ _NSURLSessionTLSVersions _NSURLSessionTLSVersionsOfConfiguration(NSURLSessionCon
     [_attributedBundleIdentifier release];
     [_suppressedAutoAddedHTTPHeaders release];
     [_socketStreamProperties release];
+    [_appleIDContext release];
     [super dealloc];
 }
 
@@ -497,6 +498,7 @@ _NSURLSessionTLSVersions _NSURLSessionTLSVersionsOfConfiguration(NSURLSessionCon
     copy->_requiresSecureHTTPSProxyConnection = _requiresSecureHTTPSProxyConnection;
     copy->_usesNWLoader = _usesNWLoader;
     copy->_allowsHSTSWithUntrustedRootCertificate = _allowsHSTSWithUntrustedRootCertificate;
+    copy->_appleIDContext = [_appleIDContext copy];
     // QUIRK: a copy doesn't keep _skipsStackTraceCapture. Not documented. Evidence:
     // black-box observation on macOS 26.7.3 (tier 2). Test: tests/nsurlsessionconfiguration-spi.m,
     // "quirk: copy drops _skipsStackTraceCapture".
@@ -530,6 +532,8 @@ SPI_COPY(NSString *, _sourceApplicationSecondaryIdentifier, set_sourceApplicatio
 SPI_COPY(NSString *, _attributedBundleIdentifier, set_attributedBundleIdentifier)
 SPI_COPY(NSSet *, _suppressedAutoAddedHTTPHeaders, set_suppressedAutoAddedHTTPHeaders)
 SPI_COPY(NSDictionary *, _socketStreamProperties, set_socketStreamProperties)
+// Unlike the others, the loader acts on this one (see "Apple ID context" in NSCFURLSession.m).
+SPI_COPY(id, _appleIDContext, set_appleIDContext)
 
 #undef SPI_SCALAR
 #undef SPI_COPY

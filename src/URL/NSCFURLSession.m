@@ -42,6 +42,7 @@
 #import <Foundation/NSURL.h>
 #import <Foundation/NSURLError.h>
 #import <Foundation/NSURLResponse.h>
+#import <Foundation/NSValue.h>
 #import <Foundation/NSRunLoop.h>
 #import <Foundation/NSStream.h>
 #include <CoreFoundation/CFRunLoop.h>
@@ -86,6 +87,7 @@ static void deliverMetrics(__NSCFURLSession *session, NSURLSessionTask *task, NS
 - (id)_delegateForTask:(NSURLSessionTask *)task respondingTo:(SEL)selector;
 - (void)_addDelegateBlock:(void (^)(void))block;
 - (void)_taskDidFinish:(NSURLSessionTask *)task;
+- (id)_appleIDStatusCodes;
 @end
 
 // Scheduling takes over the stream's delegate, and an NSInputStream subclass
@@ -117,7 +119,11 @@ static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStrea
 - (void)_resumeBodyOfTransfer:(void *)easy;
 - (void)_redirectDecided:(NSURLRequest *)request response:(NSHTTPURLResponse *)response;
 - (void)_offerChallenge:(NSArray *)spaces index:(NSUInteger)index response:(NSHTTPURLResponse *)response;
-- (void)_expireChallenge:(NSUInteger)serial;
+- (void)_expireChallenge:(NSUInteger)serial deadline:(CFAbsoluteTime)deadline;
+- (void)_startResourceTimeout;
+- (void)_openTransferWithRequest:(NSURLRequest *)request;
+- (void)_askAppleIDContext:(NSHTTPURLResponse *)response answer:(_NSURLSessionAppleIDAnswer)answer;
+- (void)_askAppleIDContextAboutResponse;
 @end
 
 @implementation __NSCFURLSession
@@ -148,6 +154,7 @@ static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStrea
         _lock = [[NSLock alloc] init];
         _tasks = [[NSMutableSet alloc] init];
         _nextTaskIdentifier = 1;
+        _appleIDStatusCodes = [[[_configuration _appleIDContext] relevantHTTPStatusCodes] copy];
     }
     return self;
 }
@@ -160,7 +167,13 @@ static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStrea
     [_sessionDescription release];
     [_lock release];
     [_tasks release];
+    [_appleIDStatusCodes release];
     [super dealloc];
+}
+
+- (id)_appleIDStatusCodes
+{
+    return _appleIDStatusCodes;
 }
 
 - (void)_markShared
@@ -638,6 +651,8 @@ static BOOL isSameOrigin(NSURL *a, NSURL *b)
         _countOfBytesExpectedToSend = [[request HTTPBody] length];
         _pendingHeaderLines = [[NSMutableArray alloc] init];
         _settings = [[_NSURLSessionTaskSettings alloc] init];
+        if ([_session _appleIDStatusCodes] != nil)
+            _appleIDContext = [[[_session _configurationNoCopy] _appleIDContext] copy];
     }
     return self;
 }
@@ -672,6 +687,8 @@ static BOOL isSameOrigin(NSURL *a, NSURL *b)
     [_redirectResponse release];
     [_credential release];
     [_credentialURL release];
+    [_appleIDContext release];
+    [_appleIDHeaders release];
     [_taskBody release];
     [_taskBodyError release];
     [_bodyStream release];
@@ -921,8 +938,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     const _NSURLSessionCurlAPI *curl = [self _curl];
     NSMutableDictionary *headers = [NSMutableDictionary dictionary];
     NSMutableSet *lowercaseNames = [NSMutableSet set];
-    NSDictionary *sources[2] = { [request allHTTPHeaderFields], [[self _configuration] HTTPAdditionalHeaders] };
-    for (int i = 0; i < 2; i++)
+    NSDictionary *sources[3] = { _appleIDHeaders, [request allHTTPHeaderFields], [[self _configuration] HTTPAdditionalHeaders] };
+    for (int i = 0; i < 3; i++)
     {
         for (NSString *name in sources[i])
         {
@@ -1089,6 +1106,26 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
 - (void)_sendRequest:(NSURLRequest *)request
 {
+    if (_appleIDContext == nil || _appleIDHeadersDecided)
+    {
+        _appleIDHeadersDecided = NO;
+        [self _openTransferWithRequest:request];
+        return;
+    }
+    [self _askAppleIDContext:nil answer:^(BOOL proceed, NSDictionary *headers, NSURLRequest *unused) {
+        if (!proceed)
+        {
+            [self _finishWithError:[self _errorWithCode:NSURLErrorCancelled description:@"cancelled"]];
+            return;
+        }
+        [_appleIDHeaders release];
+        _appleIDHeaders = [headers retain];
+        [self _openTransferWithRequest:request];
+    }];
+}
+
+- (void)_openTransferWithRequest:(NSURLRequest *)request
+{
     NSHTTPCookieStorage *cookieStorage = _NSURLSessionCookieStorageForRequest([self _configuration], request);
     if (cookieStorage == nil || _NSURLSessionHasCookieHeader([self _configuration], request))
     {
@@ -1100,6 +1137,13 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     });
 }
 
+- (void)_startResourceTimeout
+{
+    NSTimeInterval timeout = [[self _configuration] timeoutIntervalForResource];
+    if (_resourceDeadline == 0 && timeout > 0)
+        _resourceDeadline = CFAbsoluteTimeGetCurrent() + timeout;
+}
+
 - (void)_openTransferWithRequest:(NSURLRequest *)request cookieHeader:(NSString *)cookieHeader
 {
     if (_finished)
@@ -1107,9 +1151,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     NSURL *url = [request URL];
     NSString *scheme = [[url scheme] lowercaseString];
     NSURLSessionConfiguration *configuration = [self _configuration];
+    [self _startResourceTimeout];
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (_resourceDeadline == 0 && [configuration timeoutIntervalForResource] > 0)
-        _resourceDeadline = now + [configuration timeoutIntervalForResource];
     if (_resourceDeadline != 0 && now >= _resourceDeadline)
     {
         [self _finishWithError:[self _errorWithCode:NSURLErrorTimedOut description:@"The resource timeout expired"]];
@@ -1360,6 +1403,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
             _redirectResponse = nil;
             [_redirectBody release];
             _redirectBody = nil;
+            _asksAppleIDContext = NO;
         }
         return;
     }
@@ -1469,6 +1513,15 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         // A waiting upload is being polled already.
         if (_upload.rejected && !_upload.waiting)
             [self _resumeBodyLater];
+    }
+
+    // Held until the transfer ends, to ask the context then.
+    if (_appleIDContext != nil && [[_session _appleIDStatusCodes] containsObject:[NSNumber numberWithInteger:[response statusCode]]])
+    {
+        _redirectResponse = [response retain];
+        _redirectBody = [[NSMutableData alloc] init];
+        _asksAppleIDContext = YES;
+        return;
     }
 
     // the cookies of every response, redirects included
@@ -1689,6 +1742,11 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         [self _followRedirect];
         return;
     }
+    if (_asksAppleIDContext)
+    {
+        [self _askAppleIDContextAboutResponse];
+        return;
+    }
     if (_redirectResponse != nil)
     {
         [self _askForCredential];
@@ -1804,7 +1862,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         proposedCredential:proposed previousFailureCount:_authFailureCount failureResponse:response error:nil sender:nil] autorelease];
     NSURL *url = [_currentRequest URL];
     NSUInteger serial = ++_challengeSerial;
-    [self _expireChallenge:serial];
+    [self _expireChallenge:serial deadline:_resourceDeadline];
     if (_finished)
         return;
     [_session _addDelegateBlock:^{
@@ -1845,19 +1903,107 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     }];
 }
 
-// The resource timeout also bounds the wait for the delegate.
-- (void)_expireChallenge:(NSUInteger)serial
+// Apple ID context: an object that adds header fields to the requests of a session's tasks, and decides about
+// responses whose status it lists. _askForCredential does the same for the task's delegate.
+//
+// QUIRK: none of this is documented. Evidence: black-box observation on macOS 27.3 with a context of our own
+// (tier 2). Test: tests/nsurlsession-apple-id-context.m, which pins that
+// - the context is copied by the configuration, its copies and every task, and asked once per session for the status
+//   codes; if they are nil it is not asked anything else. The session's context counts even for a task that adopted
+//   another configuration;
+// - before a request is sent, redirects and answers to a challenge included, it is asked with a nil response. NO
+//   cancels the task. With YES its fields replace those of the request, which does not show them;
+// - it is asked about a response with a listed status before anything else is done with it: no cookies are stored, no
+//   redirect followed and no challenge offered. With NO the response is the task's result, with YES another request
+//   is sent instead (see _askAppleIDContextAboutResponse);
+// - the request and resource timeouts cover the wait for an answer, also while the task is suspended.
+// Not done yet: on macOS, WebSocket tasks ask the context too.
+- (void)_askAppleIDContext:(NSHTTPURLResponse *)response answer:(_NSURLSessionAppleIDAnswer)answer
 {
-    if (_finished || serial != _challengeSerial || _resourceDeadline == 0)
+    [self _startResourceTimeout];
+    CFAbsoluteTime deadline = _resourceDeadline;
+    NSTimeInterval idle = [self _idleTimeoutForRequest:_currentRequest];
+    if (idle > 0 && (deadline == 0 || CFAbsoluteTimeGetCurrent() + idle < deadline))
+        deadline = CFAbsoluteTimeGetCurrent() + idle;
+    NSUInteger serial = ++_challengeSerial;
+    [self _expireChallenge:serial deadline:deadline];
+    if (_finished)
         return;
-    if (CFAbsoluteTimeGetCurrent() >= _resourceDeadline)
+
+    NSURLSessionTask *task = _downloadTask != nil ? _downloadTask : self;
+    // May be called on any thread; the first call counts.
+    _NSURLSessionAppleIDAnswer completion = ^(BOOL proceed, NSDictionary *headers, NSURLRequest *request) {
+        NSDictionary *headersCopy = [headers copy];
+        NSURLRequest *requestCopy = [request copy];
+        _NSURLSessionCurlPerform(^{
+            if (serial == _challengeSerial && !_finished)
+            {
+                _challengeSerial++;
+                answer(proceed, headersCopy, requestCopy);
+            }
+        });
+        [headersCopy release];
+        [requestCopy release];
+    };
+    // Not on the transport thread: the context may load something itself before it answers.
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        if ([_appleIDContext respondsToSelector:@selector(URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:)])
+        {
+            [_appleIDContext URLSession:_session task:task getAppleIDRequestOrHeadersForResponse:response completionHandler:completion];
+        }
+        else
+        {
+            [_appleIDContext URLSession:_session task:task getAppleIDHeadersForResponse:response completionHandler:^(BOOL proceed, NSDictionary *headers) {
+                completion(proceed, headers, nil);
+            }];
+        }
+        [pool drain];
+    });
+}
+
+- (void)_askAppleIDContextAboutResponse
+{
+    NSHTTPURLResponse *response = [_redirectResponse autorelease];
+    _redirectResponse = nil;
+    _asksAppleIDContext = NO;
+    [self _askAppleIDContext:response answer:^(BOOL proceed, NSDictionary *headers, NSURLRequest *request) {
+        if (!proceed)
+        {
+            _NSURLSessionStoreResponseCookies(_NSURLSessionCookieStorageForRequest([self _configuration], _currentRequest), self, response);
+            [self _redirectDecided:nil response:response];
+            return;
+        }
+        if (request != nil)
+        {
+            // Its body, or none, replaces that of an upload task.
+            _streamedUploadTask = NO;
+            [_taskBody release];
+            _taskBody = nil;
+        }
+        else if (headers != nil)
+        {
+            [_appleIDHeaders release];
+            _appleIDHeaders = [headers retain];
+            _appleIDHeadersDecided = YES;
+        }
+        [self _redirectDecided:request != nil ? request : _currentRequest response:response];
+    }];
+}
+
+// A deadline also bounds the wait for the delegate or the Apple ID context; 0 is none.
+- (void)_expireChallenge:(NSUInteger)serial deadline:(CFAbsoluteTime)deadline
+{
+    if (_finished || serial != _challengeSerial || deadline == 0)
+        return;
+    if (CFAbsoluteTimeGetCurrent() >= deadline)
     {
-        [self _finishWithError:[self _errorWithCode:NSURLErrorTimedOut description:@"The resource timeout expired"]];
+        [self _finishWithError:[self _errorWithCode:NSURLErrorTimedOut description:deadline == _resourceDeadline ? @"The resource timeout expired" : @"The request timed out"]];
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         _NSURLSessionCurlPerform(^{
-            [self _expireChallenge:serial];
+            [self _expireChallenge:serial deadline:deadline];
         });
     });
 }
@@ -1929,6 +2075,11 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     _metricsReportedByOwner = YES;
 }
 
+- (void)_setDownloadTask:(NSURLSessionTask *)task
+{
+    _downloadTask = task;
+}
+
 - (void)_setStreamedUploadTask
 {
     _streamedUploadTask = YES;
@@ -1964,6 +2115,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
             [self autorelease];
         }] retain];
         [(__NSCFURLSessionDataTask *)_innerTask _setMetricsReportedByOwner];
+        [(__NSCFURLSessionDataTask *)_innerTask _setDownloadTask:self];
         /* The delegate hears how far the download is; at most ten times a second, and
            always the last piece. */
         if (_completionHandler == nil) {
