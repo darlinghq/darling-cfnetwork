@@ -12,6 +12,7 @@
 #import "NSURLProtectionSpaceInternal.h"
 #import "NSURLResponseInternal.h"
 #import <CFNetwork/CFURLAuthChallenge.h>
+#import <Foundation/NSLegacyIvarAccess.h>
 
 @implementation NSURLAuthenticationChallenge
 
@@ -23,12 +24,13 @@
 
 - (void)dealloc
 {
-    [_proposedCredential release];
-    [_protectionSpace release];
-    [_failureResponse release];
-    [_error release];
-    [_sender release];
+    [NS_EXTRA(NSURLAuthenticationChallenge, self)->_proposedCredential release];
+    [NS_EXTRA(NSURLAuthenticationChallenge, self)->_protectionSpace release];
+    [NS_EXTRA(NSURLAuthenticationChallenge, self)->_failureResponse release];
+    [NS_EXTRA(NSURLAuthenticationChallenge, self)->_error release];
+    [NS_EXTRA(NSURLAuthenticationChallenge, self)->_sender release];
 
+    NS_EXTRA_FREE(NSURLAuthenticationChallenge, self);
     [super dealloc];
 }
 
@@ -74,12 +76,12 @@
     self = [super init];
     if (self != nil)
     {
-        _protectionSpace = [space retain];
-        _proposedCredential = [credential retain];
-        _previousFailureCount = previousFailureCount;
-        _failureResponse = [response retain];
-        _error = [error retain];
-        _sender = [sender retain];
+        NS_EXTRA(NSURLAuthenticationChallenge, self)->_protectionSpace = [space retain];
+        NS_EXTRA(NSURLAuthenticationChallenge, self)->_proposedCredential = [credential retain];
+        NS_EXTRA(NSURLAuthenticationChallenge, self)->_previousFailureCount = previousFailureCount;
+        NS_EXTRA(NSURLAuthenticationChallenge, self)->_failureResponse = [response retain];
+        NS_EXTRA(NSURLAuthenticationChallenge, self)->_error = [error retain];
+        NS_EXTRA(NSURLAuthenticationChallenge, self)->_sender = [sender retain];
     }
     return self;
 }
@@ -102,32 +104,32 @@
 
 - (NSURLProtectionSpace *)protectionSpace
 {
-    return _protectionSpace;
+    return NS_EXTRA(NSURLAuthenticationChallenge, self)->_protectionSpace;
 }
 
 - (NSURLCredential *)proposedCredential
 {
-    return _proposedCredential;
+    return NS_EXTRA(NSURLAuthenticationChallenge, self)->_proposedCredential;
 }
 
 - (NSInteger)previousFailureCount
 {
-    return _previousFailureCount;
+    return NS_EXTRA(NSURLAuthenticationChallenge, self)->_previousFailureCount;
 }
 
 - (NSURLResponse *)failureResponse
 {
-    return _failureResponse;
+    return NS_EXTRA(NSURLAuthenticationChallenge, self)->_failureResponse;
 }
 
 - (NSError *)error
 {
-    return _error;
+    return NS_EXTRA(NSURLAuthenticationChallenge, self)->_error;
 }
 
 - (id<NSURLAuthenticationChallengeSender>)sender
 {
-    return _sender;
+    return NS_EXTRA(NSURLAuthenticationChallenge, self)->_sender;
 }
 
 - (id)initWithCoder:(NSCoder *)decoder

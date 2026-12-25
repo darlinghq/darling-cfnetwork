@@ -23,6 +23,7 @@
 #import <Foundation/NSDate.h>
 #import <Foundation/NSURLSession.h>
 #import <Foundation/NSPathUtilities.h>
+#import <Foundation/NSLegacyIvarAccess.h>
 
 static NSUInteger NSURLCacheDefaultMemoryCapacity = kCFURLCacheDefaultMemoryCapacity;
 static NSUInteger NSURLCacheDefaultDiskCapacity = kCFURLCacheDefaultDiskCapacity;
@@ -50,7 +51,7 @@ static NSUInteger NSURLCacheDefaultDiskCapacity = kCFURLCacheDefaultDiskCapacity
     self = [self _initWithCFCachedURLResponse:cachedResponse];
     if (self)
     {
-        _response = [response retain];
+        NS_EXTRA(NSCachedURLResponse, self)->_response = [response retain];
     }
     if (cachedResponse)
     {
@@ -71,7 +72,7 @@ static NSUInteger NSURLCacheDefaultDiskCapacity = kCFURLCacheDefaultDiskCapacity
     self = [super init];
     if (self)
     {
-        _cachedResponseRef = (CFCachedURLResponseRef)CFRetain(cachedResponse);
+        NS_EXTRA(NSCachedURLResponse, self)->_cachedResponseRef = (CFCachedURLResponseRef)CFRetain(cachedResponse);
     }
     return self;
 }
@@ -83,11 +84,12 @@ static NSUInteger NSURLCacheDefaultDiskCapacity = kCFURLCacheDefaultDiskCapacity
 
 - (void)dealloc
 {
-    [_response release];
-    if (_cachedResponseRef != NULL)
+    [NS_EXTRA(NSCachedURLResponse, self)->_response release];
+    if (NS_EXTRA(NSCachedURLResponse, self)->_cachedResponseRef != NULL)
     {
-        CFRelease(_cachedResponseRef);
+        CFRelease(NS_EXTRA(NSCachedURLResponse, self)->_cachedResponseRef);
     }
+    NS_EXTRA_FREE(NSCachedURLResponse, self);
     [super dealloc];
 }
 
@@ -242,27 +244,27 @@ static BOOL cachedUserInfoHasOnlySecureClasses(id object)
 
 - (CFCachedURLResponseRef)_CFCachedURLResponse
 {
-    return _cachedResponseRef;
+    return NS_EXTRA(NSCachedURLResponse, self)->_cachedResponseRef;
 }
 
 - (NSURLResponse*)response
 {
-    if (!_response)
+    if (!NS_EXTRA(NSCachedURLResponse, self)->_response)
     {
-        CFURLResponseRef response = CFCachedURLResponseGetResponse(_cachedResponseRef);
+        CFURLResponseRef response = CFCachedURLResponseGetResponse(NS_EXTRA(NSCachedURLResponse, self)->_cachedResponseRef);
         if (CFURLResponseIsHTTPResponse(response)) {
-            _response = [[NSHTTPURLResponse _responseWithCFURLResponse:response] retain];
+            NS_EXTRA(NSCachedURLResponse, self)->_response = [[NSHTTPURLResponse _responseWithCFURLResponse:response] retain];
         } else {
-            _response = [[NSURLResponse _responseWithCFURLResponse:response] retain];
+            NS_EXTRA(NSCachedURLResponse, self)->_response = [[NSURLResponse _responseWithCFURLResponse:response] retain];
         }
     }
-    return _response;
+    return NS_EXTRA(NSCachedURLResponse, self)->_response;
 }
 
 - (NSData*)data
 {
     CFDataRef data = NULL;
-    if (CFCachedURLResponseLoadData(_cachedResponseRef, &data) && data == NULL)
+    if (CFCachedURLResponseLoadData(NS_EXTRA(NSCachedURLResponse, self)->_cachedResponseRef, &data) && data == NULL)
     {
         // The data is empty (CFCachedURLResponseLoadData has no data object for an entry of no bytes).
         return [NSData data];
@@ -273,12 +275,12 @@ static BOOL cachedUserInfoHasOnlySecureClasses(id object)
 
 - (NSDictionary*)userInfo
 {
-    return (NSDictionary*)CFCachedURLResponseGetUserInfo(_cachedResponseRef);
+    return (NSDictionary*)CFCachedURLResponseGetUserInfo(NS_EXTRA(NSCachedURLResponse, self)->_cachedResponseRef);
 }
 
 - (NSURLCacheStoragePolicy)storagePolicy
 {
-    return (NSURLCacheStoragePolicy)CFCachedURLResponseGetStoragePolicy(_cachedResponseRef);
+    return (NSURLCacheStoragePolicy)CFCachedURLResponseGetStoragePolicy(NS_EXTRA(NSCachedURLResponse, self)->_cachedResponseRef);
 }
 
 @end
