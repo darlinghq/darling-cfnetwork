@@ -56,6 +56,7 @@ CF_PRIVATE
     NSURLProtocol *_protocol;
     NSMutableArray *_pendingDelegateOperations;    // delegate calls waiting for the one on the delegate queue
     BOOL _delegateOperationQueued;
+    id _successorDelegate;    // retained: it still gets the calls queued when the load ended
 }
 
 - (void)performDefaultHandlingForAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
@@ -72,7 +73,15 @@ CF_PRIVATE
 - (NSURLRequest *)originalRequest;
 - (NSDictionary *)_connectionProperties;
 - (void)_setDefersCallbacks:(BOOL)defers;
+- (void)_moveToConnection:(NSURLConnection *)connection delegate:(id<NSURLConnectionDataDelegate>)delegate;
 - (void)dealloc;
 - (id)initWithInfo:(const struct InternalInit *)info;
 
+@end
+
+@interface NSURLConnection (TakingOverLoad)
+// A new connection that goes on with the load of this one and sends its messages, from the next one on, to another
+// delegate (NSURLDownload takes over a load this way). Only the kinds of messages that the first delegate took are
+// sent. This object has no load any more: its methods do nothing.
+- (NSURLConnection *)_connectionTakingOverLoadWithDelegate:(id<NSURLConnectionDataDelegate>)delegate;
 @end

@@ -624,6 +624,7 @@ static CFCachedURLResponseRef cache(const void *info, CFCachedURLResponseRef cac
 - (void)dealloc
 {
     [_pendingDelegateOperations release];
+    [_successorDelegate release];
     [_originalRequest release];
     [_protocol release];
     CFRelease(_cfurlconnection);
@@ -656,6 +657,23 @@ static CFCachedURLResponseRef cache(const void *info, CFCachedURLResponseRef cac
 - (void)_setDelegateQueue:(NSOperationQueue *)queue
 {
     _delegateQueue = queue;
+}
+
+- (void)_moveToConnection:(NSURLConnection *)connection delegate:(id<NSURLConnectionDataDelegate>)delegate
+{
+    @synchronized (self) {
+        // both are retained while the connection is active, as in -start
+        if (_connectionActive) {
+            [_delegate autorelease];
+            [delegate retain];
+            [_connection autorelease];
+            [connection retain];
+        }
+        [_successorDelegate autorelease];
+        _successorDelegate = [delegate retain];
+        _delegate = delegate;
+        _connection = connection;
+    }
 }
 
 - (NSURLRequest *)currentRequest
@@ -855,6 +873,15 @@ static BOOL isBuiltInScheme(NSString *scheme)
 - (void)setDefersCallbacks:(BOOL)defers
 {
     [_internal _setDefersCallbacks:defers];
+}
+
+- (NSURLConnection *)_connectionTakingOverLoadWithDelegate:(id<NSURLConnectionDataDelegate>)delegate
+{
+    NSURLConnection *successor = [[NSURLConnection alloc] init];
+    successor->_internal = _internal;
+    _internal = nil;
+    [successor->_internal _moveToConnection:successor delegate:delegate];
+    return [successor autorelease];
 }
 
 - (void)dealloc
