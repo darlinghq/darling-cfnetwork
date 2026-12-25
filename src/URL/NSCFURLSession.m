@@ -971,7 +971,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
     NSURL *url = [request URL];
     NSString *scheme = [[url scheme] lowercaseString];
-    if ([scheme isEqualToString:@"file"])
+    if ([scheme isEqualToString:@"file"] || [scheme isEqualToString:@"data"])
     {
         [self _startLocalTransferWithRequest:request];
         return;
@@ -1025,7 +1025,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     }];
 }
 
-// file: URLs are loaded by NSURLConnection, which also makes their errors;
+// file: and data: URLs are loaded by NSURLConnection, which also makes their errors;
 // the result goes to the task as an HTTP response and body do.
 - (void)_startLocalTransferWithRequest:(NSURLRequest *)request
 {
@@ -1048,8 +1048,12 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return;
     if (body == nil || response == nil)
     {
-        NSInteger code = error != nil ? [error code] : NSURLErrorUnknown;
-        [self _finishWithError:[self _errorWithCode:code description:[error localizedDescription]]];
+        NSError *failure = [self _errorWithCode:error != nil ? [error code] : NSURLErrorUnknown
+            description:[error localizedDescription]];
+        // a data: URL that cannot be read fails in CFNetwork's domain
+        if (error != nil)
+            failure = [NSError errorWithDomain:[error domain] code:[error code] userInfo:[failure userInfo]];
+        [self _finishWithError:failure];
         return;
     }
     [self _deliverResponse:response];

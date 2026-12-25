@@ -149,6 +149,8 @@ struct _CFURLConnection {
 
     // A file: URL is read from the file system; there is no HTTP message then.
     Boolean isFile;
+    // A data: URL holds its content itself; there is neither an HTTP message nor a stream then.
+    Boolean isData;
     // Owned: openConnection() sets the Cookie header on it after the stream has been made from it.
     CFHTTPMessageRef message;
     CFURLRequestRef request;
@@ -336,15 +338,17 @@ static Boolean noopCredentialStorage(const void *info) {
 
 static void connectionGotResponse(struct _CFURLConnection *connection, CFURLResponseRef response);
 static void connectionFailed(struct _CFURLConnection *connection, CFErrorRef error);
+static void connectionGotData(struct _CFURLConnection *connection, CFDataRef data);
+static void connectionFinished(struct _CFURLConnection *connection);
 
-static Boolean isFileURL(CFURLRef url) {
+static Boolean hasScheme(CFURLRef url, CFStringRef expected) {
     CFStringRef scheme = url ? CFURLCopyScheme(url) : NULL;
     if (scheme == NULL) {
         return false;
     }
-    Boolean isFile = CFStringCompare(scheme, CFSTR("file"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    Boolean matches = CFStringCompare(scheme, expected, kCFCompareCaseInsensitive) == kCFCompareEqualTo;
     CFRelease(scheme);
-    return isFile;
+    return matches;
 }
 
 // The MIME types of the file name extensions macOS 26.7.3 reports for files loaded through NSURLConnection.
@@ -506,7 +510,197 @@ static void openFileConnection(struct _CFURLConnection *connection) {
     CFReadStreamOpen(connection->stream);
 }
 
+// data: URLs (RFC 2397): data:[<media type>][;base64],<data>
+//
+// QUIRK: where RFC 2397 says otherwise or says nothing, the URL is read as macOS reads it:
+// - no charset parameter gives no text encoding name, not US-ASCII; a media type without "/" is text/plain;
+//   the type and the charset are reported in lower case, the type and the charset value without surrounding spaces;
+// - the header is percent-decoded as a whole before it is split at ";"; a parameter that begins with "base64"
+//   means base64, one that contains "charset=" names the encoding, and the first such one counts;
+// - base64 data may contain white space; otherwise it is groups of four characters, each of which may be padded;
+// - a URL whose part after "data:" begins with "/" or has no "," fails with error -10 of
+//   kCFErrorDomainCFNetwork; the request method is ignored.
+// Evidence: black-box observation of NSURLConnection and NSURLSession on macOS 10.14.4 and 26.7.3 (x86_64),
+// the same results on both (tier 2). Test: tests/data-url.m
+#define DATA_URL_ERROR_CODE (-10)
+
+static int hexValue(UInt8 c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int base64Value(UInt8 c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static CFDataRef createPercentDecodedData(const UInt8 *text, CFIndex length) {
+    CFMutableDataRef decoded = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    for (CFIndex idx = 0; idx < length; idx++) {
+        UInt8 byte = text[idx];
+        if (byte == '%' && length - idx > 2 && hexValue(text[idx + 1]) >= 0 && hexValue(text[idx + 2]) >= 0) {
+            byte = (UInt8)(hexValue(text[idx + 1]) << 4 | hexValue(text[idx + 2]));
+            idx += 2;
+        }
+        CFDataAppendBytes(decoded, &byte, 1);
+    }
+    return decoded;
+}
+
+// NULL if TEXT is not base64
+static CFDataRef createBase64DecodedData(const UInt8 *text, CFIndex length) {
+    CFMutableDataRef decoded = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    UInt8 group[4];
+    int count = 0;
+    for (CFIndex idx = 0; idx < length; idx++) {
+        UInt8 c = text[idx];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r') {
+            continue;
+        }
+        group[count++] = c;
+        if (count < 4) {
+            continue;
+        }
+        count = 0;
+        int padding = group[3] != '=' ? 0 : group[2] != '=' ? 1 : 2;
+        UInt32 bits = 0;
+        for (int i = 0; i < 4 - padding; i++) {
+            int value = base64Value(group[i]);
+            if (value < 0) {
+                CFRelease(decoded);
+                return NULL;
+            }
+            bits |= (UInt32)value << (18 - 6 * i);
+        }
+        UInt8 bytes[3] = { (UInt8)(bits >> 16), (UInt8)(bits >> 8), (UInt8)bits };
+        CFDataAppendBytes(decoded, bytes, 3 - padding);
+    }
+    if (count != 0) {
+        CFRelease(decoded);
+        return NULL;
+    }
+    return decoded;
+}
+
+// What the media type and parameters before the "," of a data: URL say
+static void parseDataURLHeader(const UInt8 *bytes, CFIndex length, CFStringRef *mimeType, CFStringRef *encodingName,
+                               Boolean *isBase64) {
+    CFStringRef escaped = CFStringCreateWithBytes(kCFAllocatorDefault, bytes, length, kCFStringEncodingUTF8, false);
+    CFStringRef header = escaped ? CFURLCreateStringByReplacingPercentEscapes(kCFAllocatorDefault, escaped, CFSTR("")) : NULL;
+    if (header == NULL) {
+        // the escapes are not UTF-8
+        header = escaped ? (CFStringRef)CFRetain(escaped) : (CFStringRef)CFRetain(CFSTR(""));
+    }
+    CFArrayRef parts = CFStringCreateArrayBySeparatingStrings(kCFAllocatorDefault, header, CFSTR(";"));
+
+    *mimeType = NULL;
+    *encodingName = NULL;
+    *isBase64 = false;
+    for (CFIndex idx = 0; idx < CFArrayGetCount(parts); idx++) {
+        CFStringRef part = (CFStringRef)CFArrayGetValueAtIndex(parts, idx);
+        CFRange whole = CFRangeMake(0, CFStringGetLength(part));
+        CFRange found;
+        if (idx == 0) {
+            if (CFStringFindWithOptions(part, CFSTR("/"), whole, 0, &found)) {
+                CFMutableStringRef type = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, part);
+                CFStringTrimWhitespace(type);
+                CFStringLowercase(type, NULL);
+                *mimeType = type;
+            }
+        } else if (CFStringFindWithOptions(part, CFSTR("base64"), whole, kCFCompareAnchored | kCFCompareCaseInsensitive, &found)) {
+            *isBase64 = true;
+        } else if (*encodingName == NULL &&
+                   CFStringFindWithOptions(part, CFSTR("charset="), whole, kCFCompareCaseInsensitive, &found)) {
+            CFIndex start = found.location + found.length;
+            CFStringRef value = CFStringCreateWithSubstring(kCFAllocatorDefault, part,
+                                                            CFRangeMake(start, whole.length - start));
+            CFMutableStringRef name = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, value);
+            CFRelease(value);
+            CFStringTrimWhitespace(name);
+            CFStringLowercase(name, NULL);
+            *encodingName = name;
+        }
+    }
+    if (*mimeType == NULL) {
+        *mimeType = (CFStringRef)CFRetain(CFSTR("text/plain"));
+    }
+    if (*encodingName != NULL && CFStringGetLength(*encodingName) == 0) {
+        CFRelease(*encodingName);
+        *encodingName = NULL;
+    }
+    CFRelease(parts);
+    CFRelease(header);
+    if (escaped != NULL) {
+        CFRelease(escaped);
+    }
+}
+
+// The whole load: there is nothing to wait for, so the response, the data and the end are queued at once
+static void openDataConnection(struct _CFURLConnection *connection) {
+    CFURLRef url = CFURLRequestGetURL(connection->request);
+    CFURLRef absolute = CFURLCopyAbsoluteURL(url);
+    CFDataRef text = CFStringCreateExternalRepresentation(kCFAllocatorDefault, CFURLGetString(absolute),
+                                                          kCFStringEncodingUTF8, 0);
+    CFRelease(absolute);
+
+    const UInt8 *bytes = text ? CFDataGetBytePtr(text) : NULL;
+    CFIndex length = text ? CFDataGetLength(text) : 0;
+    const UInt8 *colon = length ? memchr(bytes, ':', length) : NULL;
+    const UInt8 *spec = colon ? colon + 1 : NULL;
+    CFIndex specLength = spec ? bytes + length - spec : 0;
+    const UInt8 *comma = specLength && spec[0] != '/' ? memchr(spec, ',', specLength) : NULL;
+
+    CFStringRef mimeType = NULL, encodingName = NULL;
+    CFDataRef body = NULL;
+    if (comma != NULL) {
+        Boolean isBase64;
+        parseDataURLHeader(spec, comma - spec, &mimeType, &encodingName, &isBase64);
+        body = createPercentDecodedData(comma + 1, spec + specLength - (comma + 1));
+        if (isBase64) {
+            CFDataRef decoded = createBase64DecodedData(CFDataGetBytePtr(body), CFDataGetLength(body));
+            CFRelease(body);
+            body = decoded;
+        }
+    }
+
+    if (body == NULL) {
+        CFErrorRef error = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainCFNetwork, DATA_URL_ERROR_CODE, NULL);
+        connectionFailed(connection, error);
+        CFRelease(error);
+    } else {
+        CFURLResponseRef response = CFURLResponseCreate(kCFAllocatorDefault, url, mimeType, CFDataGetLength(body),
+                                                        encodingName);
+        connectionGotResponse(connection, response);
+        CFRelease(response);
+        if (CFDataGetLength(body) > 0) {
+            connectionGotData(connection, body);
+        }
+        connectionFinished(connection);
+        CFRelease(body);
+    }
+
+    if (mimeType != NULL) {
+        CFRelease(mimeType);
+    }
+    if (encodingName != NULL) {
+        CFRelease(encodingName);
+    }
+    if (text != NULL) {
+        CFRelease(text);
+    }
+}
+
 static void openConnection(struct _CFURLConnection * connection) {
+    if (connection->isData) {
+        openDataConnection(connection);
+        return;
+    }
     if (connection->isFile) {
         openFileConnection(connection);
         return;
@@ -597,17 +791,8 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
                                  ConnectionEventType type, CFTypeRef payload) {
     assert(!connection->finished);
 
-    OSSpinLockLock(&connection->eventsLock);
-    if (!connection->events) {
-        connection->events = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
-    }
-    ConnectionEvent *event = connectionEventAllocate(type, payload);
-    CFArrayAppendValue(connection->events, event);
-    CFRelease(event);
-    OSSpinLockUnlock(&connection->eventsLock);
-
-    signalConnectionSource(connection);
-
+    // Before the event is queued: the client's thread may deliver it at once and then ask for the
+    // connection's response or error.
     switch (type) {
         case kConnectionEventGotResponse: {
             assert(!connection->response);
@@ -626,6 +811,17 @@ static void queueConnectionEvent(struct _CFURLConnection *connection,
             break;
         }
     }
+
+    OSSpinLockLock(&connection->eventsLock);
+    if (!connection->events) {
+        connection->events = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    }
+    ConnectionEvent *event = connectionEventAllocate(type, payload);
+    CFArrayAppendValue(connection->events, event);
+    CFRelease(event);
+    OSSpinLockUnlock(&connection->eventsLock);
+
+    signalConnectionSource(connection);
 
     if (type & kConnectionEventFinishedBit) {
         connection->finished = true;
@@ -1089,8 +1285,12 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     if (connection->createdTime <= 0) {
         connection->createdTime = CFURLREQUEST_MIN_TIMEOUT;
     }
-    connection->isFile = isFileURL(CFURLRequestGetURL(request));
-    if (connection->isFile) {
+    connection->isFile = hasScheme(CFURLRequestGetURL(request), CFSTR("file"));
+    connection->isData = hasScheme(CFURLRequestGetURL(request), CFSTR("data"));
+    if (connection->isData) {
+        connection->message = NULL;
+        connection->stream = NULL;
+    } else if (connection->isFile) {
         connection->message = NULL;
         connection->stream = CFReadStreamCreateWithFile(kCFAllocatorDefault, CFURLRequestGetURL(request));
     } else {
@@ -1108,7 +1308,7 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
     kCFStreamEventErrorOccurred |
     kCFStreamEventEndEncountered;
 
-    if (!connection->isFile) {
+    if (!connection->isFile && !connection->isData) {
         setProxy(connection->stream);
     }
 
@@ -1118,7 +1318,9 @@ CFURLConnectionRef CFURLConnectionCreate(CFAllocatorRef allocator, CFURLRequestR
         .retain = (void *(*)(void *))&noopRetain,
         .release = (void (*)(void *))&noopRelease
     };
-    CFReadStreamSetClient(connection->stream, flags, readStreamEvent, &clientContext);
+    if (!connection->isData) {
+        CFReadStreamSetClient(connection->stream, flags, readStreamEvent, &clientContext);
+    }
 
     connection->zStream = malloc(sizeof(z_stream));
     connection->zStream->zalloc = Z_NULL;
@@ -1348,7 +1550,7 @@ static void updateQueue(void *ctx) {
         // not after a cancel: the redirected request must not be sent
         Boolean reopen = valid && connection->replacementStream != NULL;
         OSSpinLockUnlock(&queue_lock);
-        if (stopped) {
+        if (stopped && connection->stream != NULL) {
             CFReadStreamClose(connection->stream);
             CFReadStreamUnscheduleFromRunLoop(connection->stream, runLoop, kCFRunLoopCommonModes);
             if (reopen) {
