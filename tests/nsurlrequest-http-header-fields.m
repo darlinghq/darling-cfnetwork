@@ -38,6 +38,25 @@ int main(void)
         [r setValue:nil forHTTPHeaderField:@"X-Absent"];
         expect([[r allHTTPHeaderFields] count] == 1, @"nil on an absent field adds nothing");
         expect([[r allHTTPHeaderFields] objectForKey:@"X-Absent"] == nil, @"absent field stays absent");
+
+        [r setValue:@"a=1" forHTTPHeaderField:@"cookie"];
+        [r addValue:@"b=2" forHTTPHeaderField:@"Cookie"];
+        expect([[r valueForHTTPHeaderField:@"Cookie"] isEqualToString:@"a=1,b=2"], @"addValue joins cookies with a comma too");
+
+        [r setAllHTTPHeaderFields:@{@"X-D": @"1", @"x-d": @"2", @"X-Keep": @"keep"}];
+        [r setValue:@"3" forHTTPHeaderField:@"X-d"];
+        expect([[r allHTTPHeaderFields] count] == 2, @"setValue leaves one spelling of the field");
+        expect([[r valueForHTTPHeaderField:@"x-d"] isEqualToString:@"3"], @"setValue leaves no old value behind");
+
+        [r setAllHTTPHeaderFields:@{@"X-D": @"1", @"x-d": @"2", @"X-Keep": @"keep"}];
+        [r setValue:nil forHTTPHeaderField:@"X-d"];
+        expect([r valueForHTTPHeaderField:@"x-d"] == nil, @"nil removes every spelling of the field");
+        expect([[r allHTTPHeaderFields] count] == 1, @"removing every spelling leaves other fields");
+
+        [r addValue:nil forHTTPHeaderField:@"x-keep"];
+        expect([[r valueForHTTPHeaderField:@"X-Keep"] isEqualToString:@"keep"], @"addValue:nil keeps a present field");
+        [r addValue:nil forHTTPHeaderField:@"X-Absent"];
+        expect([[r allHTTPHeaderFields] count] == 1, @"addValue:nil on an absent field adds nothing");
     }
     if (failures)
     {
