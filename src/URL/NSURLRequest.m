@@ -503,6 +503,8 @@ static const struct {
 @end
 
 @implementation NSMutableURLRequest
+// Redeclared read-write in the header; the setters are methods of this class.
+@dynamic URL, cachePolicy, timeoutInterval, mainDocumentURL, networkServiceType;
 
 // The getters are inherited from NSURLRequest; the setters are written out below.
 @dynamic allowsCellularAccess, allowsExpensiveNetworkAccess, allowsConstrainedNetworkAccess;
@@ -579,6 +581,8 @@ static const struct {
 @end
 
 @implementation NSMutableURLRequest (NSMutableHTTPURLRequest)
+// The getters are inherited from NSURLRequest.
+@dynamic HTTPMethod, allHTTPHeaderFields, HTTPBody, HTTPBodyStream, HTTPShouldHandleCookies, HTTPShouldUsePipelining;
 
 - (void)setHTTPMethod:(NSString *)method
 {
