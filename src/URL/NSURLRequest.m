@@ -29,6 +29,8 @@
 
 
 @implementation NSURLRequest
+// Declared in the header; the accessors are the methods of this class.
+@dynamic URL, cachePolicy, timeoutInterval, mainDocumentURL, networkServiceType;
 
 static NSTimeInterval defaultTimeout = 60.0;
 
@@ -501,6 +503,8 @@ static const struct {
 @end
 
 @implementation NSMutableURLRequest
+// Redeclared read-write in the header; the setters are methods of this class.
+@dynamic URL, cachePolicy, timeoutInterval, mainDocumentURL, networkServiceType;
 
 // The getters are inherited from NSURLRequest; the setters are written out below.
 @dynamic allowsCellularAccess, allowsExpensiveNetworkAccess, allowsConstrainedNetworkAccess;
@@ -574,9 +578,8 @@ static const struct {
     CFURLRequestSetAttribution((CFMutableURLRequestRef)[self _CFURLRequest], (CFURLRequestAttribution)attribution);
 }
 
-@end
-
-@implementation NSMutableURLRequest (NSMutableHTTPURLRequest)
+// NSMutableURLRequest (NSMutableHTTPURLRequest) is implemented here, in the class implementation: the ppc compiler
+// cannot emit the property lists of a class and of its category from one file.
 
 - (void)setHTTPMethod:(NSString *)method
 {
