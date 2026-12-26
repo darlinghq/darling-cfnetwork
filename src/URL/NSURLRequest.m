@@ -578,11 +578,8 @@ static const struct {
     CFURLRequestSetAttribution((CFMutableURLRequestRef)[self _CFURLRequest], (CFURLRequestAttribution)attribution);
 }
 
-@end
-
-@implementation NSMutableURLRequest (NSMutableHTTPURLRequest)
-// The getters are inherited from NSURLRequest.
-@dynamic HTTPMethod, allHTTPHeaderFields, HTTPBody, HTTPBodyStream, HTTPShouldHandleCookies, HTTPShouldUsePipelining;
+// NSMutableURLRequest (NSMutableHTTPURLRequest) is implemented here, in the class implementation: the ppc compiler
+// cannot emit the property lists of a class and of its category from one file.
 
 - (void)setHTTPMethod:(NSString *)method
 {
