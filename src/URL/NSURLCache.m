@@ -292,6 +292,8 @@ static NSURLRequest* requestOfDataTask(NSURLSessionDataTask* dataTask)
 }
 
 @implementation NSURLCache
+// Declared in the header; the accessors are the methods of this class.
+@dynamic memoryCapacity, diskCapacity, currentMemoryUsage, currentDiskUsage;
 
 static NSURLCache* sharedURLCache = nil;
 static Boolean sharedURLCacheSet = false;

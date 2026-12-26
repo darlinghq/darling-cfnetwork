@@ -183,6 +183,8 @@ static void removeNotifyingObject(CFHTTPCookieStorageRef storage, NSHTTPCookieSt
 #define STORAGE (_internal->_storage)
 
 @implementation NSHTTPCookieStorage
+// Declared in the header; the accessors are the methods of this class.
+@dynamic cookies, cookieAcceptPolicy;
 
 // The shared storage, made the first time it is asked for unless a process has set one before.
 static NSHTTPCookieStorage *sharedStorage = nil;

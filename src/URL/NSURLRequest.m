@@ -29,6 +29,8 @@
 
 
 @implementation NSURLRequest
+// Declared in the header; the accessors are the methods of this class.
+@dynamic URL, cachePolicy, timeoutInterval, mainDocumentURL, networkServiceType;
 
 static NSTimeInterval defaultTimeout = 60.0;
 
