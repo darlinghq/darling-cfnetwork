@@ -36,17 +36,21 @@ static Boolean __CFURLProtectionSpaceStringsEqual(CFStringRef a, CFStringRef b) 
     return a == b || (a != NULL && b != NULL && CFEqual(a, b));
 }
 
-// Two protection spaces are the same when they agree on host, port, server type (which tells a proxy from an
-// origin server and gives the protocol), realm and authentication method. Known gap: NSURLProtectionSpace maps a
-// protocol the server types do not cover (such as "smtp") to HTTP, so such spaces compare equal to HTTP ones. GUESS: the documentation of NSURLProtectionSpace names host, port, protocol and
-// realm as what a credential is matched on and does not say what isEqual compares; the authentication
-// method is added because spaces that differ in it ask for different credentials.
+// QUIRK: the default authentication scheme is equal to every scheme, so a credential stored for it is found for all
+// of them and the other way round; two other schemes must be the same. The hash leaves the scheme out for that.
+// Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/nsurlprotectionspace-equality.m.
+// Known gap: NSURLProtectionSpace maps a protocol that the server types do not cover (such as "smtp") to HTTP, so
+// such spaces compare equal to HTTP ones.
+static Boolean __CFURLProtectionSpaceSchemesEqual(CFURLProtectionSpaceAuthenticationSchemeType a, CFURLProtectionSpaceAuthenticationSchemeType b) {
+    return a == b || a == kCFURLProtectionSpaceAuthenticationSchemeDefault || b == kCFURLProtectionSpaceAuthenticationSchemeDefault;
+}
+
 static Boolean __CFURLProtectionSpaceEqual(CFTypeRef cf1, CFTypeRef cf2) {
     const struct _CFURLProtectionSpace *a = (const struct _CFURLProtectionSpace *)cf1;
     const struct _CFURLProtectionSpace *b = (const struct _CFURLProtectionSpace *)cf2;
     return a->port == b->port
         && a->serverType == b->serverType
-        && a->scheme == b->scheme
+        && __CFURLProtectionSpaceSchemesEqual(a->scheme, b->scheme)
         && __CFURLProtectionSpaceStringsEqual(a->host, b->host)
         && __CFURLProtectionSpaceStringsEqual(a->realm, b->realm);
 }
@@ -55,7 +59,6 @@ static CFHashCode __CFURLProtectionSpaceHash(CFTypeRef cf) {
     const struct _CFURLProtectionSpace *space = (const struct _CFURLProtectionSpace *)cf;
     CFHashCode hash = (CFHashCode)space->port;
     hash = hash * 31 + (CFHashCode)space->serverType;
-    hash = hash * 31 + (CFHashCode)space->scheme;
     hash = hash * 31 + (space->host != NULL ? CFHash(space->host) : 0);
     hash = hash * 31 + (space->realm != NULL ? CFHash(space->realm) : 0);
     return hash;

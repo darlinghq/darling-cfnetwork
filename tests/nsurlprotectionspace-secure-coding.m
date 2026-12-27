@@ -321,7 +321,8 @@ int main(int argc, char **argv) {
                 CHECK(decodeSpoof(replace(good, @"_kind", @"other"), secure) == nil);
                 CHECK(decodeSpoof(replace(good, @"port", nil), secure) == nil);
                 CHECK(decodeSpoof(replace(good, @"port", @"443"), secure) == nil);
-                CHECK(decodeSpoof(replace(good, @"type", @4), secure) == nil);
+                CHECK([[decodeSpoof(replace(good, @"type", @4), secure) protocol] isEqualToString:@"ftps"]);
+                CHECK(decodeSpoof(replace(good, @"type", @-1), secure) == nil);
                 CHECK(decodeSpoof(replace(good, @"type", @0), secure) == nil);
                 CHECK(decodeSpoof(replace(good, @"type", @9), secure) == nil);
                 CHECK(decodeSpoof(replace(good, @"scheme", @0), secure) == nil);

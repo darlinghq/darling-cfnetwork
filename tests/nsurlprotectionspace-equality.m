@@ -1,10 +1,9 @@
 #import <Foundation/Foundation.h>
 
 // NSURLProtectionSpace equality and hash sit on CFURLProtectionSpace: two spaces made from the same host, port,
-// protocol, realm and authentication method are equal and hash alike; changing any one of them breaks equality.
-// Which fields isEqual compares is not documented (the NSURLProtectionSpace overview names host, port, protocol and
-// realm as what a credential is matched on), so the authentication method is included on a GUESS. Known gap, not
-// tested: a protocol the server types do not cover ("smtp") is stored as HTTP.
+// protocol, realm and authentication method are equal and hash alike; changing any one of them breaks equality,
+// except that the default method is equal to every other one. Which fields isEqual compares is not documented; the
+// test passes on macOS 26.7.3. Known gap, not tested: a protocol the server types do not cover ("smtp") is stored as HTTP.
 
 static int failures = 0;
 
@@ -37,7 +36,10 @@ int main(void)
         expect(![base isEqual:make(@"example.test", 8443, NSURLProtectionSpaceHTTPS, @"realm", NSURLAuthenticationMethodHTTPBasic)], @"port");
         expect(![base isEqual:make(@"example.test", 443, NSURLProtectionSpaceHTTP, @"realm", NSURLAuthenticationMethodHTTPBasic)], @"protocol");
         expect(![base isEqual:make(@"example.test", 443, NSURLProtectionSpaceHTTPS, @"other", NSURLAuthenticationMethodHTTPBasic)], @"realm");
-        expect(![base isEqual:make(@"example.test", 443, NSURLProtectionSpaceHTTPS, @"realm", NSURLAuthenticationMethodHTTPDigest)], @"authentication method (GUESS)");
+        expect(![base isEqual:make(@"example.test", 443, NSURLProtectionSpaceHTTPS, @"realm", NSURLAuthenticationMethodHTTPDigest)], @"authentication method");
+        NSURLProtectionSpace *anyMethod = make(@"example.test", 443, NSURLProtectionSpaceHTTPS, @"realm", NSURLAuthenticationMethodDefault);
+        expect([base isEqual:anyMethod] && [anyMethod isEqual:base], @"the default method is equal to another one");
+        expect([base hash] == [anyMethod hash], @"and hashes like it");
         expect(![base isEqual:nil] && ![base isEqual:@"example.test"], @"not equal to nil or another class");
 
         // The proxy type strings equal the server protocol strings, but a proxy space is a different space from an origin
