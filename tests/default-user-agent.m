@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #include <arpa/inet.h>
 #include <mach-o/dyld.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -16,7 +17,10 @@ static int failures;
 static char received[8192];
 
 static void *answerOne(void *argument) {
-    int client = accept((int) (long) argument, NULL, NULL);
+    struct pollfd server = { .fd = (int) (long) argument, .events = POLLIN };
+    if (poll(&server, 1, 10000) != 1)
+        return NULL;
+    int client = accept(server.fd, NULL, NULL);
     ssize_t length = 0, got;
     while (length < (ssize_t) sizeof(received) - 1 && (got = read(client, received + length, sizeof(received) - 1 - length)) > 0) {
         length += got;

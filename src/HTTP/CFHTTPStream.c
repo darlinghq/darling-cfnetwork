@@ -36,7 +36,6 @@
 #if defined(__MACH__)
 #include <SystemConfiguration/SCSchemaDefinitions.h> /* For the HTTP proxy keys */
 #endif
-#include <dispatch/dispatch.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <string.h>
@@ -759,14 +758,16 @@ static void closeRequestResources1(_CFHTTPRequest *req) {
 // "Name/version CFNetwork/x.y.z Darwin/x.y.z", as every loader of macOS sends it. Observed on macOS 26.7.3: the name is
 // CFBundleName or the file name of the program, the version is CFBundleVersion, and only letters, digits and !$&'*+-._~ are not escaped.
 // Test: tests/default-user-agent.m
+// Text that has no UTF-8 form is left out.
 static CFStringRef copyEscapedForUserAgent(CFStringRef text) {
-    return CFURLCreateStringByAddingPercentEscapes(NULL, text, NULL, CFSTR("\"#%(),/:;<=>?@[\\]^`{|}"), kCFStringEncodingUTF8);
+    CFStringRef escaped = !text ? NULL : CFURLCreateStringByAddingPercentEscapes(NULL, text, NULL, CFSTR("\"#%(),/:;<=>?@[\\]^`{|}"), kCFStringEncodingUTF8);
+    return escaped ? escaped : CFRetain(CFSTR(""));
 }
 
 extern CFStringRef _CFNetworkUserAgentString(void) {
     static CFStringRef userAgentString = NULL;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         CFDictionaryRef info = CFBundleGetInfoDictionary(CFBundleGetMainBundle());
         CFStringRef name = info ? CFDictionaryGetValue(info, kCFBundleNameKey) : NULL;
         CFStringRef version = info ? CFDictionaryGetValue(info, kCFBundleVersionKey) : NULL;
@@ -786,7 +787,7 @@ extern CFStringRef _CFNetworkUserAgentString(void) {
         escaped = copyEscapedForUserAgent(name);
         CFStringAppend(agent, escaped);
         CFRelease(escaped);
-        CFRelease(name);
+        if (name) CFRelease(name);
 
         if (version && CFGetTypeID(version) == CFStringGetTypeID()) {
             escaped = copyEscapedForUserAgent(version);
@@ -803,7 +804,7 @@ extern CFStringRef _CFNetworkUserAgentString(void) {
                              cfnetwork >> 16, (cfnetwork >> 8) & 0xff, cfnetwork & 0xff, host.release);
         userAgentString = CFStringCreateCopy(NULL, agent);
         CFRelease(agent);
-    });
+    CF_ONCE_END(once);
     return userAgentString;
 }
 
