@@ -67,6 +67,7 @@ int main(void)
         [storage setCredential:bob forProtectionSpace:a];
         NSDictionary *forA = [storage credentialsForProtectionSpace:a];
         expect([forA count] == 2 && [forA objectForKey:@"alice"] == alice && [forA objectForKey:@"bob"] == bob, @"credentials are keyed by user name");
+        expect([storage defaultCredentialForProtectionSpace:a] == alice, @"the first one is the default");
         expect([storage credentialsForProtectionSpace:b] == nil, @"other spaces are separate");
         // An equal protection space finds the same credentials.
         expect([[storage credentialsForProtectionSpace:space(@"a.example.test")] count] == 2, @"lookup by an equal space");
@@ -102,6 +103,9 @@ int main(void)
         [storage setDefaultCredential:bob forProtectionSpace:a];
         expect([storage defaultCredentialForProtectionSpace:a] == bob, @"default credential");
         expect([storage defaultCredentialForProtectionSpace:b] == nil, @"defaults are per space");
+        [storage setDefaultCredential:nil forProtectionSpace:a];
+        expect([storage defaultCredentialForProtectionSpace:a] == nil && [[storage credentialsForProtectionSpace:a] count] == 2, @"nil clears only the default");
+        [storage setDefaultCredential:bob forProtectionSpace:a];
         NSURLCredential *carol = [NSURLCredential credentialWithUser:@"carol" password:@"3" persistence:NSURLCredentialPersistenceForSession];
         [storage setDefaultCredential:carol forProtectionSpace:b];
         expect([[storage credentialsForProtectionSpace:b] objectForKey:@"carol"] == carol, @"a default that is not in the set is added (documented)");
@@ -116,10 +120,10 @@ int main(void)
         [storage setDefaultCredential:carolNew forProtectionSpace:b];
         expect(counter.fired == before, @"setting the same default again changes nothing");
         [storage removeCredential:bob forProtectionSpace:a];
-        expect([storage defaultCredentialForProtectionSpace:a] == nil, @"GUESS: removing the default credential clears the default");
+        expect([storage defaultCredentialForProtectionSpace:a] == nil, @"removing the default credential clears the default");
         expect([[storage credentialsForProtectionSpace:a] objectForKey:@"bob"] == nil, @"and removes it from the set");
 
-        // GUESS: replacing the default's user in the set moves the default with it.
+        // Replacing the default's user in the set moves the default with it.
         NSURLCredential *dana1 = [NSURLCredential credentialWithUser:@"dana" password:@"1" persistence:NSURLCredentialPersistenceForSession];
         NSURLCredential *dana2 = [NSURLCredential credentialWithUser:@"dana" password:@"2" persistence:NSURLCredentialPersistenceForSession];
         NSURLProtectionSpace *c = space(@"c.example.test");
