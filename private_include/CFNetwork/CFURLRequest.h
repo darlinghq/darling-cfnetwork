@@ -99,6 +99,15 @@ Boolean CFURLRequestSetHTTPBodyStream(CFMutableURLRequestRef request, CFReadStre
 void CFURLRequestSetHTTPRequestBody(CFMutableURLRequestRef request, CFDataRef body);
 void CFURLRequestSetHTTPRequestBodyStream(CFMutableURLRequestRef request, CFReadStreamRef bodyStream);
 Boolean CFURLRequestHandleCookies(CFMutableURLRequestRef request, Boolean enabled);
+
+// The names that applications use for a request made from an HTTP message and for its header fields.
+CFURLRequestRef CFURLRequestCreateHTTPRequest(CFAllocatorRef allocator, CFHTTPMessageRef message, CFArrayRef unused, CFURLRequestCachePolicy policy, CFTimeInterval timeout, CFURLRef mainDocumentURL);
+CFMutableURLRequestRef CFURLRequestCreateMutableHTTPRequest(CFAllocatorRef allocator, CFHTTPMessageRef message, CFArrayRef unused, CFURLRequestCachePolicy policy, CFTimeInterval timeout, CFURLRef mainDocumentURL);
+CFStringRef CFURLRequestCopyHTTPHeaderFieldValue(CFURLRequestRef request, CFStringRef field);
+void CFURLRequestSetHTTPHeaderFieldValue(CFMutableURLRequestRef request, CFStringRef field, CFStringRef value);
+void CFURLRequestAppendHTTPHeaderFieldValue(CFMutableURLRequestRef request, CFStringRef field, CFStringRef value);
+void CFURLRequestSetMultipleHTTPHeaderFields(CFMutableURLRequestRef request, CFDictionaryRef fields);
+void CFURLRequestSetShouldHandleHTTPCookies(CFMutableURLRequestRef request, Boolean shouldHandle);
 Boolean CFURLRequestUseHTTPPipelining(CFMutableURLRequestRef request, Boolean enabled);
 
 CF_EXPORT const CFStringRef _kCFURLCachePartitionKey;

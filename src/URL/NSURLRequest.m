@@ -593,23 +593,7 @@ static const struct {
 
 - (void)setValue:(NSString *)value forHTTPHeaderField:(NSString *)field
 {
-    CFMutableURLRequestRef req = (CFMutableURLRequestRef)[self _CFURLRequest];
-    CFIndex idx = CFURLRequestFirstFieldIndex(req, (CFStringRef)field, 0);
-    if (value != nil)
-    {
-        if (idx == kCFNotFound)
-        {
-            CFURLRequestAddValueForHTTPField(req, (CFStringRef)field, (CFStringRef)value);
-            return;
-        }
-        CFURLRequestReplaceHTTPField(req, idx, (CFStringRef)value);
-        idx = CFURLRequestFirstFieldIndex(req, (CFStringRef)field, idx + 1);
-    }
-    // setAllHTTPHeaderFields: can store names that differ only in case.
-    while (idx != kCFNotFound && CFURLRequestRemoveHTTPField(req, idx))
-    {
-        idx = CFURLRequestFirstFieldIndex(req, (CFStringRef)field, idx);
-    }
+    CFURLRequestSetHTTPHeaderFieldValue((CFMutableURLRequestRef)[self _CFURLRequest], (CFStringRef)field, (CFStringRef)value);
 }
 
 - (void)addValue:(NSString *)value forHTTPHeaderField:(NSString *)field

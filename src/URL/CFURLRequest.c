@@ -803,6 +803,92 @@ Boolean CFURLRequestHandleCookies(CFMutableURLRequestRef request, Boolean enable
     return true;
 }
 
+void CFURLRequestSetShouldHandleHTTPCookies(CFMutableURLRequestRef request, Boolean shouldHandle) {
+    CFURLRequestHandleCookies(request, shouldHandle);
+}
+
+CFStringRef CFURLRequestCopyHTTPHeaderFieldValue(CFURLRequestRef request, CFStringRef field) {
+    return CFURLRequestCopyValueForHTTPField(request, field);
+}
+
+// A NULL value removes the field.
+void CFURLRequestSetHTTPHeaderFieldValue(CFMutableURLRequestRef request, CFStringRef field, CFStringRef value) {
+    CFIndex idx = CFURLRequestFirstFieldIndex(request, field, 0);
+    if (value != NULL) {
+        if (idx == kCFNotFound) {
+            CFURLRequestAddValueForHTTPField(request, field, value);
+            return;
+        }
+        CFURLRequestReplaceHTTPField(request, idx, value);
+        idx = CFURLRequestFirstFieldIndex(request, field, idx + 1);
+    }
+    // -[NSMutableURLRequest setAllHTTPHeaderFields:] can store names that differ only in case.
+    while (idx != kCFNotFound && CFURLRequestRemoveHTTPField(request, idx)) {
+        idx = CFURLRequestFirstFieldIndex(request, field, idx);
+    }
+}
+
+// QUIRK: appending NULL removes the field.
+// Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/cfurlrequest-http-message.m.
+void CFURLRequestAppendHTTPHeaderFieldValue(CFMutableURLRequestRef request, CFStringRef field, CFStringRef value) {
+    if (value == NULL) {
+        CFURLRequestSetHTTPHeaderFieldValue(request, field, NULL);
+    } else {
+        CFURLRequestAddValueForHTTPField(request, field, value);
+    }
+}
+
+static void setFieldFromDictionary(const void *field, const void *value, void *request) {
+    CFURLRequestSetHTTPHeaderFieldValue((CFMutableURLRequestRef)request, (CFStringRef)field, (CFStringRef)value);
+}
+
+// Fields that are not in the dictionary stay as they are.
+void CFURLRequestSetMultipleHTTPHeaderFields(CFMutableURLRequestRef request, CFDictionaryRef fields) {
+    CFDictionaryApplyFunction(fields, setFieldFromDictionary, request);
+}
+
+// GUESS: the third argument is an array (macOS 26.7.3 raises an exception for a stream and for data), but what it holds
+// is not known: it is ignored.
+CFMutableURLRequestRef CFURLRequestCreateMutableHTTPRequest(CFAllocatorRef allocator, CFHTTPMessageRef message, CFArrayRef unused,
+                                                            CFURLRequestCachePolicy policy, CFTimeInterval timeout, CFURLRef mainDocumentURL) {
+    CFURLRef url = CFHTTPMessageCopyRequestURL(message);
+    CFMutableURLRequestRef request = (CFMutableURLRequestRef)CFURLRequestCreate(allocator, url, policy, timeout);
+    if (url != NULL) {
+        CFRelease(url);
+    }
+    request->_mutable = true;
+    CFURLRequestSetMainDocumentURL(request, mainDocumentURL);
+
+    CFStringRef version = CFHTTPMessageCopyVersion(message);
+    if (version != NULL) {
+        CFRelease(request->_version);
+        request->_version = version;
+    }
+    CFStringRef method = CFHTTPMessageCopyRequestMethod(message);
+    if (method != NULL) {
+        CFURLRequestSetHTTPMethod(request, method);
+        CFRelease(method);
+    }
+    CFDictionaryRef fields = CFHTTPMessageCopyAllHeaderFields(message);
+    if (fields != NULL) {
+        CFURLRequestSetMultipleHTTPHeaderFields(request, fields);
+        CFRelease(fields);
+    }
+    CFDataRef body = CFHTTPMessageCopyBody(message);
+    if (body != NULL) {
+        CFURLRequestSetHTTPBody(request, body);
+        CFRelease(body);
+    }
+    return request;
+}
+
+// QUIRK: the fields of this request can be changed like those of a mutable one.
+// Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/cfurlrequest-http-message.m.
+CFURLRequestRef CFURLRequestCreateHTTPRequest(CFAllocatorRef allocator, CFHTTPMessageRef message, CFArrayRef unused,
+                                              CFURLRequestCachePolicy policy, CFTimeInterval timeout, CFURLRef mainDocumentURL) {
+    return CFURLRequestCreateMutableHTTPRequest(allocator, message, unused, policy, timeout, mainDocumentURL);
+}
+
 Boolean CFURLRequestUseHTTPPipelining(CFMutableURLRequestRef request, Boolean enabled) {
     if (request->_mutable == false) {
         return false;
