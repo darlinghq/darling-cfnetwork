@@ -36,8 +36,13 @@
 #if defined(__MACH__)
 #include <SystemConfiguration/SCSchemaDefinitions.h> /* For the HTTP proxy keys */
 #endif
+#include <dispatch/dispatch.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <string.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/utsname.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
@@ -751,21 +756,60 @@ static void closeRequestResources1(_CFHTTPRequest *req) {
     }
 }
 
+// "Name/version CFNetwork/x.y.z Darwin/x.y.z", as every loader of macOS sends it. Observed on macOS 26.7.3: the name is
+// CFBundleName or the file name of the program, the version is CFBundleVersion, and only letters, digits and !$&'*+-._~ are not escaped.
+// Test: tests/default-user-agent.m
+static CFStringRef copyEscapedForUserAgent(CFStringRef text) {
+    return CFURLCreateStringByAddingPercentEscapes(NULL, text, NULL, CFSTR("\"#%(),/:;<=>?@[\\]^`{|}"), kCFStringEncodingUTF8);
+}
+
 extern CFStringRef _CFNetworkUserAgentString(void) {
     static CFStringRef userAgentString = NULL;
-    if (!userAgentString) {
-        CFBundleRef bundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.CFNetwork"));
-        if (bundle) {
-            CFMutableStringRef mutableString = CFStringCreateMutable(NULL, 0);
-            CFStringAppendCString(mutableString, "CFNetwork/", kCFStringEncodingASCII);
-            CFStringAppend(mutableString, CFBundleGetValueForInfoDictionaryKey(bundle, _kCFBundleShortVersionStringKey));
-            userAgentString = CFStringCreateCopy(NULL, mutableString);
-            CFRelease(mutableString);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CFDictionaryRef info = CFBundleGetInfoDictionary(CFBundleGetMainBundle());
+        CFStringRef name = info ? CFDictionaryGetValue(info, kCFBundleNameKey) : NULL;
+        CFStringRef version = info ? CFDictionaryGetValue(info, kCFBundleVersionKey) : NULL;
+        CFMutableStringRef agent = CFStringCreateMutable(NULL, 0);
+        CFStringRef escaped;
+
+        if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
+            CFRetain(name);
         } else {
-            userAgentString = CFSTR("CFNetwork (unknown version)");
+            char path[PATH_MAX] = "";
+            uint32_t size = sizeof(path);
+            const char *slash;
+            _NSGetExecutablePath(path, &size);
+            slash = strrchr(path, '/');
+            name = CFStringCreateWithFileSystemRepresentation(NULL, slash ? slash + 1 : path);
         }
-    }
+        escaped = copyEscapedForUserAgent(name);
+        CFStringAppend(agent, escaped);
+        CFRelease(escaped);
+        CFRelease(name);
+
+        if (version && CFGetTypeID(version) == CFStringGetTypeID()) {
+            escaped = copyEscapedForUserAgent(version);
+            CFStringAppendFormat(agent, NULL, CFSTR("/%@"), escaped);
+            CFRelease(escaped);
+        } else {
+            CFStringAppend(agent, CFSTR(" (unknown version)"));
+        }
+
+        int32_t cfnetwork = NSVersionOfRunTimeLibrary("CFNetwork");
+        struct utsname host;
+        uname(&host);
+        CFStringAppendFormat(agent, NULL, CFSTR(" CFNetwork/%d.%d.%d Darwin/%s"),
+                             cfnetwork >> 16, (cfnetwork >> 8) & 0xff, cfnetwork & 0xff, host.release);
+        userAgentString = CFStringCreateCopy(NULL, agent);
+        CFRelease(agent);
+    });
     return userAgentString;
+}
+
+// Private, imported by Podcasts.
+CF_EXPORT CFStringRef _CFNetworkCopyDefaultUserAgentString(CFAllocatorRef allocator) {
+    return CFRetain(_CFNetworkUserAgentString());
 }
 
 extern void cleanUpRequest(CFHTTPMessageRef req, int length, Boolean forPersistentConnection, Boolean forProxy) {
