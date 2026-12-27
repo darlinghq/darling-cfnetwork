@@ -14,6 +14,7 @@
 #import "NSURLSessionCurl.h"
 #import "NSURLSessionCurlErrors.h"
 #import "NSURLRequestInternal.h"
+#import "CFHTTPInternal.h"
 #import <CFNetwork/CFNSURLConnection.h>
 
 #import <Foundation/NSArray.h>
@@ -505,20 +506,7 @@ static void deliverFlushCompletion(void (^completionHandler)(void))
 
 NSString *_NSURLSessionDefaultUserAgent(void)
 {
-    static NSString *agent = nil;
-    static __CFOnceToken once;
-    CF_ONCE_BEGIN(once)
-        NSString *name = [[NSProcessInfo processInfo] processName];
-        NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-        if (version == nil)
-            version = @"(unknown version)";
-        int32_t cfnetwork = NSVersionOfRunTimeLibrary("CFNetwork");
-        struct utsname host;
-        uname(&host);
-        agent = [[NSString alloc] initWithFormat:@"%@/%@ CFNetwork/%d.%d.%d Darwin/%s", name, version,
-                 cfnetwork >> 16, (cfnetwork >> 8) & 0xff, cfnetwork & 0xff, host.release];
-    CF_ONCE_END(once);
-    return agent;
+    return (NSString *)_CFNetworkUserAgentString();
 }
 
 static size_t headerCallback(char *buffer, size_t size, size_t count, void *task)

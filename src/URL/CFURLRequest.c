@@ -14,6 +14,7 @@
 #include "CFMiscUtils.h"
 #include "CFURLStorageSessionInternal.h"
 #include "CFURLRequestInternal.h"
+#include "CFHTTPInternal.h"
 
 #define STACK_BUFFER_SIZE 256
 
@@ -213,22 +214,6 @@ static void __CFURLRequestInitialize(void) {
     __kCFURLRequestTypeID = _CFRuntimeRegisterClass(&__CFURLRequestClass);
 }
 
-static CFStringRef CFURLRequestDefaultUserAgent() {
-    static CFStringRef agent = NULL;
-    static __CFOnceToken once = 0L;
-    CF_ONCE_BEGIN(once)
-        CFBundleRef bundle = CFBundleGetMainBundle();
-        CFStringRef name = CFBundleGetValueForInfoDictionaryKey(bundle, kCFBundleExecutableKey);
-        CFStringRef ver = CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("CFBundleShortVersionString"));
-#if DEVELOPERS_CAN_BE_TRUSTED_TO_NOT_SNIFF_USER_AGENTS // too bad this is not reality..
-        agent = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%@/%@ CFNetwork/129.20 Apportable/1.0"), name, ver);
-#else
-        agent = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%@/%@ CFNetwork/672.0.2 Darwin/13.0.0"), name, ver);
-#endif
-    CF_ONCE_END(once);
-    return agent;
-}
-
 CFStringRef CFURLRequestCopyDebugDescription(CFURLRequestRef req) {
     CFMutableStringRef string = CFStringCreateMutable(kCFAllocatorDefault, 0);
 
@@ -262,7 +247,7 @@ CFStringRef CFURLRequestCopyDebugDescription(CFURLRequestRef req) {
 
     CFStringRef user_agent = CFURLRequestGetHeaderFieldValue(req, CFSTR("User-Agent"));
     if (user_agent == NULL) {
-        CFStringRef agent = CFURLRequestDefaultUserAgent();
+        CFStringRef agent = _CFNetworkUserAgentString();
         CFStringAppendFormat(string, NULL, CFSTR("-H \"User-Agent\":\"%@\" "), agent);
     }
 
@@ -989,7 +974,7 @@ CFHTTPMessageRef CFHTTPMessageCreateRequestFromURLRequest(CFAllocatorRef allocat
 
     CFStringRef user_agent = CFHTTPMessageCopyHeaderFieldValue(message, CFSTR("User-Agent"));
     if (user_agent == NULL) {
-        CFStringRef agent = CFURLRequestDefaultUserAgent();
+        CFStringRef agent = _CFNetworkUserAgentString();
         CFHTTPMessageSetHeaderFieldValue(message, CFSTR("User-Agent"), agent);
     } else {
         CFRelease(user_agent);
