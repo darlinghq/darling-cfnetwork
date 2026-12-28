@@ -795,8 +795,8 @@ CFStringRef CFHTTPMessageCopyRequestMethod(CFHTTPMessageRef request) {
 CFURLRef CFHTTPMessageCopyRequestURL(CFHTTPMessageRef request) {
 //    __CFGenericValidateType(request, CFHTTPMessageGetTypeID());
 //    CFAssert2(((request->_flags & IS_RESPONSE) == 0), __kCFLogAssertion, "%s(): message 0x%x is an HTTP response, not a request", __PRETTY_FUNCTION__, request);
-    CFRetain(request->_url);
-    return request->_url;
+    // A message made empty has none until its request line is complete.
+    return request->_url ? (CFURLRef)CFRetain(request->_url) : NULL;
 }
 
 /**********************/

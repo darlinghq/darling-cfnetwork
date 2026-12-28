@@ -90,6 +90,9 @@ CFDictionaryRef _CFHTTPParseCacheControlField(CFStringRef valueString) {
             pos = _CFHTTPSkipUntil(value, tokenStart, ",");
             tokenEnd = _CFHTTPSkipWhitespace(value, pos, -1);
         }
+        if (tokenEnd < tokenStart) {
+            tokenEnd = tokenStart - 1; // an empty value, maybe followed by whitespace
+        }
 
         CFStringRef parameter = CFStringCreateWithCharacters(
             kCFAllocatorDefault,

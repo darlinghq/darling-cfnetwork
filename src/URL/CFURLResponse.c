@@ -14,6 +14,7 @@
 #include <CFNetwork/CFSocketStream.h>
 #include <CoreFoundation/CFNumber.h>
 #include <dispatch/dispatch.h>
+#include <float.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -744,8 +745,11 @@ static CacheControlField parseCacheControl(CFStringRef string) {
     }
 
     CFTypeRef maxAge = CFDictionaryGetValue(tokens, CFSTR("max-age"));
-    if (maxAge && CFGetTypeID(maxAge) == CFStringGetTypeID()) {
-        cacheControl.maxAgeValid = _CFHTTPParseSeconds(&cacheControl.maxAge, (CFStringRef)maxAge);
+    if (maxAge && CFGetTypeID(maxAge) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)maxAge) > 0) {
+        // QUIRK: a max-age whose value is not a number counts as 0; one without a value has no effect.
+        // Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/cfurlresponse-expiration-time.m.
+        cacheControl.maxAgeValid = true;
+        _CFHTTPParseSeconds(&cacheControl.maxAge, (CFStringRef)maxAge);
     }
 
     CFTypeRef sMaxAge = CFDictionaryGetValue(tokens, CFSTR("s-maxage"));
@@ -849,5 +853,23 @@ static CFTimeInterval computeMaxAge(CFURLResponseRef response) {
     }
 
     return 0;
+}
+
+// The creation time plus what is left of the freshness lifetime then.
+// QUIRK: a response with no-cache, must-revalidate or "Pragma: no-cache", or that was stale when it arrived, expires at
+// its creation time; no-store has no effect; a response that is not an HTTP one never expires (DBL_MAX).
+// Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/cfurlresponse-expiration-time.m.
+CFAbsoluteTime CFURLResponseGetExpirationTime(CFURLResponseRef response) {
+    if (!CFURLResponseIsHTTPResponse(response)) {
+        return DBL_MAX;
+    }
+    const CacheControlField *cacheControl = &parseHeaders(response)->cacheControl;
+    CFStringRef pragma = response->headerFields ? CFDictionaryGetValue(response->headerFields, CFSTR("Pragma")) : NULL;
+    if (cacheControl->noCache || cacheControl->mustRevalidate ||
+        (pragma && CFStringCompare(pragma, CFSTR("no-cache"), kCFCompareCaseInsensitive) == kCFCompareEqualTo)) {
+        return response->creationTime;
+    }
+    CFTimeInterval left = computeMaxAge(response) - computeAge(response->creationTime, response);
+    return response->creationTime + (left > 0 ? left : 0);
 }
 

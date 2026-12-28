@@ -175,76 +175,23 @@ static CFURLProtectionSpaceAuthenticationSchemeType methodToCFAuthScheme(NSStrin
 // QUIRK: the archive layout of a protection space is the one written by macOS: one dictionary, archived with an
 // unkeyed encodeObject: (the slot "$0" of the archive entry) or, when the archiver requires secure coding, under the
 // key "__nsurlprotectionspace_proto_plist". Its entries are _kind ("protection_space"), _version (3), host (left
-// out when nil), port, type, scheme and realm (left out when nil). type counts server types as 1 HTTP, 2 HTTPS,
-// 3 FTP, 5 HTTP proxy, 6 HTTPS proxy, 7 FTP proxy, 8 SOCKS proxy (4 is not used by any space made through the
-// public initializers); scheme counts authentication methods as 1 default, 2 HTTP basic, 3 HTTP digest, 4 HTML
-// form, 5 NTLM, 6 negotiate, 7 client certificate, 8 server trust. The numbers differ from this implementation's CF
-// enumerations, so they are mapped. Evidence (tier 2, black-box observation of the archives written through the
+// out when nil), port, type, scheme and realm (left out when nil). type and scheme are the numbers of
+// CFURLProtectionSpaceServerType and CFURLProtectionSpaceAuthenticationSchemeType. GUESS: that includes 4, FTPS,
+// which no space made through the public initializers has. Evidence (tier 2, black-box observation of the archives written through the
 // public API): identical on macOS 26.7.3 and 10.14.4 (x86_64). The distinguished names and the server trust are not
 // archived (the documented creating methods do not take them). Archives written here decode on both and the other
 // way round. Test: tests/nsurlprotectionspace-secure-coding.m (test_quirk_archive_layout and
 // test_quirk_decode_archive_written_by_macos).
 static NSString * const ProtectionSpaceKind = @"protection_space";
 
-
-static NSInteger archivedServerType(CFURLProtectionSpaceServerType type)
+static BOOL isServerType(NSInteger value)
 {
-    switch ((UInt32)type)
-    {
-        case kCFURLProtectionSpaceServerHTTP: return 1;
-        case kCFURLProtectionSpaceServerHTTPS: return 2;
-        case kCFURLProtectionSpaceServerFTP: return 3;
-        case kCFURLProtectionSpaceProxyHTTP: return 5;
-        case kCFURLProtectionSpaceProxyHTTPS: return 6;
-        case kCFURLProtectionSpaceProxyFTP: return 7;
-        default: return 8;
-    }
+    return value >= kCFURLProtectionSpaceServerHTTP && value <= kCFURLProtectionSpaceProxySOCKS;
 }
 
-static BOOL serverTypeFromArchive(NSInteger value, CFURLProtectionSpaceServerType *type)
+static BOOL isScheme(NSInteger value)
 {
-    switch (value)
-    {
-        case 1: *type = kCFURLProtectionSpaceServerHTTP; return YES;
-        case 2: *type = kCFURLProtectionSpaceServerHTTPS; return YES;
-        case 3: *type = kCFURLProtectionSpaceServerFTP; return YES;
-        case 5: *type = kCFURLProtectionSpaceProxyHTTP; return YES;
-        case 6: *type = kCFURLProtectionSpaceProxyHTTPS; return YES;
-        case 7: *type = kCFURLProtectionSpaceProxyFTP; return YES;
-        case 8: *type = kCFURLProtectionSpaceProxySOCKS; return YES;
-        default: return NO;
-    }
-}
-
-static NSInteger archivedScheme(CFURLProtectionSpaceAuthenticationSchemeType scheme)
-{
-    switch ((UInt32)scheme)
-    {
-        case kCFURLProtectionSpaceAuthenticationSchemeDefault: return 1;
-        case kCFURLProtectionSpaceAuthenticationSchemeHTTPBasic: return 2;
-        case kCFURLProtectionSpaceAuthenticationSchemeHTTPDigest: return 3;
-        case kCFURLProtectionSpaceAuthenticationSchemeHTMLForm: return 4;
-        case kCFURLProtectionSpaceAuthenticationSchemeNTLM: return 5;
-        case kCFURLProtectionSpaceAuthenticationSchemeNegotiate: return 6;
-        case kCFURLProtectionSpaceAuthenticationSchemeClientCertificateRequested: return 7;
-        default: return 8;
-    }
-}
-
-static BOOL schemeFromArchive(NSInteger value, CFURLProtectionSpaceAuthenticationSchemeType *scheme)
-{
-    switch (value)
-    {
-        case 1: *scheme = kCFURLProtectionSpaceAuthenticationSchemeDefault; return YES;
-        case 2: *scheme = kCFURLProtectionSpaceAuthenticationSchemeHTTPBasic; return YES;
-        case 3: *scheme = kCFURLProtectionSpaceAuthenticationSchemeHTTPDigest; return YES;
-        case 4: *scheme = kCFURLProtectionSpaceAuthenticationSchemeHTMLForm; return YES;
-        case 5: *scheme = kCFURLProtectionSpaceAuthenticationSchemeNTLM; return YES;
-        case 6: *scheme = kCFURLProtectionSpaceAuthenticationSchemeNegotiate; return YES;
-        case 7: *scheme = kCFURLProtectionSpaceAuthenticationSchemeClientCertificateRequested; return YES;
-        case 8: *scheme = kCFURLProtectionSpaceAuthenticationSchemeServerTrustEvaluationRequested; return YES;
-        default: return NO;
-    }
+    return value >= kCFURLProtectionSpaceAuthenticationSchemeDefault && value <= kCFURLProtectionSpaceAuthenticationSchemeServerTrustEvaluationRequested;
 }
 
 // Decodes are class-checked, so a space can be unarchived with secure coding required, and a value of another class
@@ -271,15 +218,13 @@ static BOOL schemeFromArchive(NSInteger value, CFURLProtectionSpaceAuthenticatio
     id port = [entries objectForKey:@"port"];
     id type = [entries objectForKey:@"type"];
     id scheme = [entries objectForKey:@"scheme"];
-    CFURLProtectionSpaceServerType serverType;
-    CFURLProtectionSpaceAuthenticationSchemeType authenticationScheme;
     if (![entries isKindOfClass:[NSDictionary class]] ||
         ![[entries objectForKey:@"_kind"] isEqual:ProtectionSpaceKind] ||
         (host != nil && ![host isKindOfClass:[NSString class]]) ||
         (realm != nil && ![realm isKindOfClass:[NSString class]]) ||
         ![port isKindOfClass:[NSNumber class]] ||
-        ![type isKindOfClass:[NSNumber class]] || !serverTypeFromArchive([type integerValue], &serverType) ||
-        ![scheme isKindOfClass:[NSNumber class]] || !schemeFromArchive([scheme integerValue], &authenticationScheme))
+        ![type isKindOfClass:[NSNumber class]] || !isServerType([type integerValue]) ||
+        ![scheme isKindOfClass:[NSNumber class]] || !isScheme([scheme integerValue]))
     {
         [self release];
         return nil;
@@ -287,7 +232,8 @@ static BOOL schemeFromArchive(NSInteger value, CFURLProtectionSpaceAuthenticatio
     self = [self _internalInit];
     if (self != nil)
     {
-        _internal = (NSURLProtectionSpaceInternal *)CFURLProtectionSpaceCreate(kCFAllocatorDefault, (CFStringRef)host, [port integerValue], serverType, (CFStringRef)realm, authenticationScheme);
+        _internal = (NSURLProtectionSpaceInternal *)CFURLProtectionSpaceCreate(kCFAllocatorDefault, (CFStringRef)host, [port integerValue], (CFURLProtectionSpaceServerType)[type integerValue],
+                                                                               (CFStringRef)realm, (CFURLProtectionSpaceAuthenticationSchemeType)[scheme integerValue]);
     }
     return self;
 }
@@ -307,8 +253,8 @@ static BOOL schemeFromArchive(NSInteger value, CFURLProtectionSpaceAuthenticatio
         [entries setObject:[self host] forKey:@"host"];
     }
     [entries setObject:[NSNumber numberWithInteger:[self port]] forKey:@"port"];
-    [entries setObject:[NSNumber numberWithInteger:archivedServerType(CFURLProtectionSpaceGetServerType(space))] forKey:@"type"];
-    [entries setObject:[NSNumber numberWithInteger:archivedScheme(CFURLProtectionSpaceGetAuthenticationScheme(space))] forKey:@"scheme"];
+    [entries setObject:[NSNumber numberWithInteger:CFURLProtectionSpaceGetServerType(space)] forKey:@"type"];
+    [entries setObject:[NSNumber numberWithInteger:CFURLProtectionSpaceGetAuthenticationScheme(space)] forKey:@"scheme"];
     if ([self realm] != nil)
     {
         [entries setObject:[self realm] forKey:@"realm"];
@@ -458,6 +404,10 @@ static BOOL schemeFromArchive(NSInteger value, CFURLProtectionSpaceAuthenticatio
         case kCFURLProtectionSpaceServerFTP:
         {
             return NSURLProtectionSpaceFTP;
+        }
+        case kCFURLProtectionSpaceServerFTPS:
+        {
+            return @"ftps";
         }
         case kCFURLProtectionSpaceProxyHTTP:
         {

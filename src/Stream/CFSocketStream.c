@@ -85,6 +85,9 @@ CONST_STRING_DECL(kCFStreamPropertySocketRemoteNetService, "kCFStreamPropertySoc
 CONST_STRING_DECL(kCFStreamPropertyShouldCloseNativeSocket, "kCFStreamPropertyShouldCloseNativeSocket")
 
 CONST_STRING_DECL(_kCFStreamPropertySocketPeerName, "_kCFStreamPropertySocketPeerName")
+// The streams don't act on these two: setting one returns FALSE, as for any property that is not known.
+CONST_STRING_DECL(_kCFStreamPropertySocketImmediateBufferSize, "_kCFStreamPropertySocketImmediateBufferSize")
+CONST_STRING_DECL(_kCFStreamPropertySocketImmediateBufferTimeOut, "_kCFStreamPropertySocketImmediateBufferTimeOut")
 
 CONST_STRING_DECL(kCFStreamPropertySSLPeerCertificates, "kCFStreamPropertySSLPeerCertificates")
 CONST_STRING_DECL(kCFStreamPropertySSLPeerTrust, "kCFStreamPropertySSLPeerTrust")

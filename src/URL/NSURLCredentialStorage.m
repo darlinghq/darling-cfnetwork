@@ -87,7 +87,7 @@ static BOOL isStorable(NSURLCredential *credential)
 }
 
 // Adds the credential to the space's set, replacing one with the same user name (documented on
-// setCredential:forProtectionSpace:). Returns whether the set changed. The caller holds the lock.
+// setCredential:forProtectionSpace:). Returns whether the set or the default changed. The caller holds the lock.
 - (BOOL)_addLocked:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space state:(__NSURLCredentialStorageState *)state
 {
     NSMutableDictionary *byUser = [state->credentials objectForKey:space];
@@ -96,19 +96,21 @@ static BOOL isStorable(NSURLCredential *credential)
         byUser = [NSMutableDictionary dictionary];
         [state->credentials setObject:byUser forKey:space];
     }
-    if ([[byUser objectForKey:credential.user] isEqual:credential])
+    BOOL changed = ![[byUser objectForKey:credential.user] isEqual:credential];
+    if (changed)
     {
-        return NO;
+        [byUser setObject:credential forKey:credential.user];
     }
-    [byUser setObject:credential forKey:credential.user];
-    // GUESS: when the replaced credential was the default of the space, the new one takes its place, so the set
-    // and the default do not disagree (the documentation is silent).
+    // QUIRK: a credential becomes the default of a space that has none, also when it was stored there before, and one for
+    // the default's user takes its place. Evidence: black-box observation on macOS 26.7.3 (tier 2).
+    // Test: tests/cfurlcredential.m.
     NSURLCredential *currentDefault = [state->defaults objectForKey:space];
-    if (currentDefault != nil && [currentDefault.user isEqual:credential.user])
+    if (currentDefault == nil || (changed && [currentDefault.user isEqual:credential.user]))
     {
         [state->defaults setObject:credential forKey:space];
+        changed = YES;
     }
-    return YES;
+    return changed;
 }
 
 // GUESS: the notification is also posted when only the default credential changes; the documentation says it is
@@ -181,8 +183,8 @@ static BOOL isStorable(NSURLCredential *credential)
             }
             changed = YES;
         }
-        // GUESS: removing a credential also clears the default of the space when that is the same user's; the
-        // documentation does not say what removal does to the default.
+        // QUIRK: removing the default credential leaves the space without one, even if it has others.
+        // Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/cfurlcredential.m.
         NSURLCredential *currentDefault = [state->defaults objectForKey:space];
         if (currentDefault != nil && [currentDefault.user isEqual:credential.user])
         {
@@ -207,9 +209,11 @@ static BOOL isStorable(NSURLCredential *credential)
 
 // If the storage does not contain the credential in the space it is added (documented on
 // setDefaultCredential:forProtectionSpace:), replacing one with the same user name as set does.
+// QUIRK: nil leaves the space without a default and its credentials as they are.
+// Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/cfurlcredential.m.
 - (void)setDefaultCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space
 {
-    if (credential == nil || space == nil || !isStorable(credential))
+    if (space == nil || (credential != nil && !isStorable(credential)))
     {
         return;
     }
@@ -217,11 +221,19 @@ static BOOL isStorable(NSURLCredential *credential)
     BOOL changed = NO;
     @synchronized (state)
     {
-        changed = [self _addLocked:credential forProtectionSpace:space state:state];
-        if (![[state->defaults objectForKey:space] isEqual:credential])
+        if (credential == nil)
         {
-            [state->defaults setObject:credential forKey:space];
-            changed = YES;
+            changed = [state->defaults objectForKey:space] != nil;
+            [state->defaults removeObjectForKey:space];
+        }
+        else
+        {
+            changed = [self _addLocked:credential forProtectionSpace:space state:state];
+            if (![[state->defaults objectForKey:space] isEqual:credential])
+            {
+                [state->defaults setObject:credential forKey:space];
+                changed = YES;
+            }
         }
     }
     if (changed)

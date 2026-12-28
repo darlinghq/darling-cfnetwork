@@ -246,6 +246,10 @@ extern const CFStringRef kCFStreamPropertyProxyExceptionsList;
  */
 extern const CFStringRef _kCFStreamPropertySocketPeerName;
 
+/* The streams don't act on these two. */
+extern const CFStringRef _kCFStreamPropertySocketImmediateBufferSize;
+extern const CFStringRef _kCFStreamPropertySocketImmediateBufferTimeOut;
+
 /* A CFBoolean: kCFBooleanTrue turns TCP_NODELAY on for the socket of the streams. */
 extern const CFStringRef _kCFStreamSocketSetNoDelay;
 /*

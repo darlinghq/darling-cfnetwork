@@ -9,10 +9,13 @@
 #pragma once
 #endif
 
+// QUIRK: both enumerations start at 1. Evidence: black-box observation on macOS 26.7.3 (tier 2).
+// Test: tests/cfurlcredential.m.
 typedef CF_ENUM(UInt32, CFURLProtectionSpaceServerType) {
-    kCFURLProtectionSpaceServerHTTP,
+    kCFURLProtectionSpaceServerHTTP = 1,
     kCFURLProtectionSpaceServerHTTPS,
     kCFURLProtectionSpaceServerFTP,
+    kCFURLProtectionSpaceServerFTPS,
     kCFURLProtectionSpaceProxyHTTP,
     kCFURLProtectionSpaceProxyHTTPS,
     kCFURLProtectionSpaceProxyFTP,
@@ -20,14 +23,14 @@ typedef CF_ENUM(UInt32, CFURLProtectionSpaceServerType) {
 };
 
 typedef CF_ENUM(UInt32, CFURLProtectionSpaceAuthenticationSchemeType) {
-    kCFURLProtectionSpaceAuthenticationSchemeDefault,
+    kCFURLProtectionSpaceAuthenticationSchemeDefault = 1,
     kCFURLProtectionSpaceAuthenticationSchemeHTTPBasic,
     kCFURLProtectionSpaceAuthenticationSchemeHTTPDigest,
     kCFURLProtectionSpaceAuthenticationSchemeHTMLForm,
     kCFURLProtectionSpaceAuthenticationSchemeNTLM,
     kCFURLProtectionSpaceAuthenticationSchemeNegotiate,
-    kCFURLProtectionSpaceAuthenticationSchemeServerTrustEvaluationRequested,
     kCFURLProtectionSpaceAuthenticationSchemeClientCertificateRequested,
+    kCFURLProtectionSpaceAuthenticationSchemeServerTrustEvaluationRequested,
 };
 
 __BEGIN_DECLS

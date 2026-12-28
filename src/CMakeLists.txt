@@ -96,6 +96,7 @@ set(cfnetwork_sources
 	URL/NSURLAuthenticationChallenge.m
 	URL/NSURLCache.m
 	URL/NSURLConnection.m
+	URL/CFURLCredential.m
 	URL/NSURLCredential.m
 	URL/NSURLCredentialStorage.m
 	URL/NSURLDownload.m

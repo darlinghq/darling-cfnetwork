@@ -51,6 +51,7 @@ CFURLResponseRef CFURLResponseCreateCopy(CFAllocatorRef allocator,
 
 CF_EXPORT
 CFAbsoluteTime CFURLResponseGetCreationTime(CFURLResponseRef response);
+CFAbsoluteTime CFURLResponseGetExpirationTime(CFURLResponseRef response);
 
 CF_EXPORT
 CFURLRef CFURLResponseGetURL(CFURLResponseRef response);
