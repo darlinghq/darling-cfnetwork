@@ -14,6 +14,8 @@
 #import <CFNetwork/CFURLCredential.h>
 #import "NSURLProtectionSpaceInternal.h"
 
+// The PowerPC compiler has no @autoreleasepool, so the pools below are made by hand.
+
 static NSURLCredentialPersistence toNS(CFURLCredentialPersistence persistence)
 {
     return (NSURLCredentialPersistence)((NSInteger)persistence - 1);
@@ -56,32 +58,30 @@ CFURLCredentialStorageRef CFURLCredentialStorageCreate(CFAllocatorRef allocator)
 
 CFDictionaryRef CFURLCredentialStorageCopyCredentialsForProtectionSpace(CFURLCredentialStorageRef storage, CFURLProtectionSpaceRef space)
 {
-    @autoreleasepool
-    {
-        return (CFDictionaryRef)[[(NSURLCredentialStorage *)storage credentialsForProtectionSpace:spaceOf(space)] retain];
-    }
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    CFDictionaryRef result = (CFDictionaryRef)[[(NSURLCredentialStorage *)storage credentialsForProtectionSpace:spaceOf(space)] retain];
+    [pool drain];
+    return result;
 }
 
 CFURLCredentialRef CFURLCredentialStorageCopyDefaultCredentialForProtectionSpace(CFURLCredentialStorageRef storage, CFURLProtectionSpaceRef space)
 {
-    @autoreleasepool
-    {
-        return (CFURLCredentialRef)[[(NSURLCredentialStorage *)storage defaultCredentialForProtectionSpace:spaceOf(space)] retain];
-    }
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    CFURLCredentialRef result = (CFURLCredentialRef)[[(NSURLCredentialStorage *)storage defaultCredentialForProtectionSpace:spaceOf(space)] retain];
+    [pool drain];
+    return result;
 }
 
 void CFURLCredentialStorageSetCredentialForProtectionSpace(CFURLCredentialStorageRef storage, CFURLCredentialRef credential, CFURLProtectionSpaceRef space)
 {
-    @autoreleasepool
-    {
-        [(NSURLCredentialStorage *)storage setCredential:(NSURLCredential *)credential forProtectionSpace:spaceOf(space)];
-    }
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    [(NSURLCredentialStorage *)storage setCredential:(NSURLCredential *)credential forProtectionSpace:spaceOf(space)];
+    [pool drain];
 }
 
 void CFURLCredentialStorageSetDefaultCredentialForProtectionSpace(CFURLCredentialStorageRef storage, CFURLCredentialRef credential, CFURLProtectionSpaceRef space)
 {
-    @autoreleasepool
-    {
-        [(NSURLCredentialStorage *)storage setDefaultCredential:(NSURLCredential *)credential forProtectionSpace:spaceOf(space)];
-    }
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    [(NSURLCredentialStorage *)storage setDefaultCredential:(NSURLCredential *)credential forProtectionSpace:spaceOf(space)];
+    [pool drain];
 }
