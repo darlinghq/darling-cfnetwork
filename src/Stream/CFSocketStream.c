@@ -1735,6 +1735,19 @@ _SocketStreamUnschedule(CFTypeRef stream, CFRunLoopRef runLoop, CFStringRef runL
 #pragma mark Utility Functions
 #endif
 
+extern void _CFRunLoopSourceWasIntermediateStep(void);
+
+/*
+** QUIRK: while a stream opens, its host lookup and the addresses that do not answer are not seen by
+** CFRunLoopRunInMode() with returnAfterSourceHandled: the first source it returns for is the one that reports the open
+** or the error. Not documented. Evidence: black-box observation on macOS 26.7.3 (tier 2).
+** Test: tests/cfsocketstream-open-one-source.c.
+*/
+static void _SocketStreamStepWhileOpening(_CFSocketStreamContext* ctxt) {
+	if (!__CFBitIsSet(ctxt->_flags, kFlagBitOpenComplete))
+		_CFRunLoopSourceWasIntermediateStep();
+}
+
 /* static */ void
 _SocketCallBack(CFSocketRef s, CFSocketCallBackType type, CFDataRef address, const void* data, _CFSocketStreamContext* ctxt) {
 
@@ -1952,8 +1965,10 @@ _SocketCallBack(CFSocketRef s, CFSocketCallBackType type, CFDataRef address, con
 		if (rsrc) CFRelease(rsrc);
 		if (wsrc) CFRelease(wsrc);
 	}
-	else
+	else {
+		_SocketStreamStepWhileOpening(ctxt);
 		__CFSpinUnlock(&ctxt->_lock);
+	}
 	
 	if (rStream) CFRelease(rStream);
 	if (wStream) CFRelease(wStream);
@@ -1966,9 +1981,10 @@ _HostCallBack(CFHostRef theHost, CFHostInfoType typeInfo, const CFStreamError* e
 	int i;
 	CFArrayRef addresses;
 	CFMutableArrayRef loops[3];
-	CFStreamError err;
+	CFStreamError err = {0, 0};
+	CFStreamEventType event = kCFStreamEventErrorOccurred;
 
-	/* Only set to non-NULL if there is an error. */
+	/* Only set to non-NULL if there is something to signal. */
 	CFReadStreamRef rStream = NULL;
 	CFWriteStreamRef wStream = NULL;
 	
@@ -2082,17 +2098,32 @@ _HostCallBack(CFHostRef theHost, CFHostInfoType typeInfo, const CFStreamError* e
 		}
 	}
 	
+	/* Connected right away? */
+	if (!ctxt->_error.error && __CFBitIsSet(ctxt->_flags, kFlagBitOpenComplete)) {
+
+		__CFBitClear(ctxt->_flags, kFlagBitOpenStarted);
+		event = kCFStreamEventOpenCompleted;
+
+		if (ctxt->_clientReadStream && __CFBitIsSet(ctxt->_flags, kFlagBitReadStreamOpened))
+			rStream = (CFReadStreamRef)CFRetain(ctxt->_clientReadStream);
+
+		if (ctxt->_clientWriteStream && __CFBitIsSet(ctxt->_flags, kFlagBitWriteStreamOpened))
+			wStream = (CFWriteStreamRef)CFRetain(ctxt->_clientWriteStream);
+	}
+
+	_SocketStreamStepWhileOpening(ctxt);
+
 	/* Unlock now. */
 	__CFSpinUnlock(&ctxt->_lock);
 	
-	/* Signal the streams of the error event. */
+	/* Signal the streams of the open or the error. */
 	if (rStream) {
-		CFReadStreamSignalEvent(rStream, kCFStreamEventErrorOccurred, &err);
+		CFReadStreamSignalEvent(rStream, event, &err);
 		CFRelease(rStream);
 	}
 		
 	if (wStream) {
-		CFWriteStreamSignalEvent(wStream, kCFStreamEventErrorOccurred, &err);
+		CFWriteStreamSignalEvent(wStream, event, &err);
 		CFRelease(wStream);
 	}
 }
