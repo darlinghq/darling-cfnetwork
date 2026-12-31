@@ -79,8 +79,10 @@
 #include "CFNetworkPriv.h"
 #include "CFNetworkInternal.h"							/* for __CFSpinLock and __CFSpinUnlock */
 #include "CFNetworkSchedule.h"
+#include "CFPriv.h"
 
 #include <math.h>										/* for fabs */
+#include <stddef.h>
 #include <sys/socket.h>
 #include <netdb_async.h>
 #include <SystemConfiguration/SystemConfiguration.h>	/* for SCNetworkReachability and flags */
@@ -124,6 +126,8 @@ static CONST_STRING_DECL(_kCFHostDescribeFormat, "<CFHost 0x%x>{info=%@}")
 #pragma mark CFHost struct
 #endif
 
+typedef struct _CFHostNameContext _CFHostNameContext;
+
 typedef struct {
 
 	CFRuntimeBase 			_base;
@@ -137,11 +141,26 @@ typedef struct {
 	//CFMutableDictionaryRef  _lookups;		// key = CFHostInfoType and value = CFTypeRef
 	CFTypeRef				_lookup;
 	CFHostInfoType			_type;
+	_CFHostNameContext*		_nameContext;
+	Boolean					_blockingNames;
 
 	CFMutableArrayRef		_schedules;		// List of loops and modes
 	CFHostClientCallBack	_callback;
 	CFHostClientContext		_client;
 } _CFHost;
+
+struct _CFHostNameContext {
+	CFSpinLock_t lock;
+	int32_t refcount;
+	_CFHost* host;
+	mach_port_t port;
+};
+
+
+typedef struct {
+	CFHostRef host;
+	CFRunLoopSourceRef source;
+} _CFHostCancelContext;
 
 
 #if 0
@@ -155,7 +174,7 @@ static _CFHost* _HostCreate(CFAllocatorRef allocator);
 static void _HostDestroy(_CFHost* host);
 static CFStringRef _HostDescribe(_CFHost* host);
 
-static void _HostCancel(_CFHost* host);
+static void _HostCancel(void* info);
 static Boolean _HostIsCancelSource(CFTypeRef lookup);
 
 static Boolean _HostBlockUntilComplete(_CFHost* host);
@@ -164,7 +183,8 @@ static Boolean _CreateLookup_NoLock(_CFHost* host, CFHostInfoType info, Boolean*
 
 static CFMachPortRef _CreateMasterAddressLookup(CFStringRef name, CFHostInfoType info, CFTypeRef context, CFStreamError* error);
 static CFTypeRef _CreateAddressLookup(CFStringRef name, CFHostInfoType info, void* context, CFStreamError* error);
-static CFMachPortRef _CreateNameLookup(CFDataRef address, void* context, CFStreamError* error);
+static CFMachPortRef _CreateNameLookup(CFDataRef address, _CFHost* host);
+static void _DestroyNameLookup_NoLock(_CFHost* host, Boolean cancel);
 static SCNetworkReachabilityRef _CreateReachabilityLookup(CFTypeRef thing, void* context, CFStreamError* error);
 static CFMachPortRef _CreateDNSLookup(CFTypeRef thing, CFHostInfoType type, void* context, CFStreamError* error);
 
@@ -287,6 +307,9 @@ _HostDestroy(_CFHost* host) {
 	
 	// Prevent anything else from taking hold
 	__CFSpinLock(&(host->_lock));
+
+	if (host->_nameContext)
+		_DestroyNameLookup_NoLock(host, TRUE);
 	
 	// Release the user's context info if there is some and a release method
 	if (host->_client.info && host->_client.release)
@@ -350,54 +373,69 @@ _HostIsCancelSource(CFTypeRef lookup) {
 
 
 /* static */ void
-_HostCancel(_CFHost* host) {
-	
+_HostCancel(void* info) {
+
+	_CFHostCancelContext* context = (_CFHostCancelContext*)info;
+	_CFHost* host = (_CFHost*)context->host;
 	CFHostClientCallBack cb = NULL;
+	CFHostClientContext client;
 	CFStreamError error;
-	void* info = NULL;
-	CFHostInfoType type = _kCFNullHostInfoType;
-	
-	// Retain here to guarantee safety really after the lookups release,
-	// but definitely before the callback.
-	CFRetain((CFHostRef)host);
-	
-	// Lock the host
+	CFHostInfoType type;
+
 	__CFSpinLock(&host->_lock);
-	
-	// If the lookup canceled, don't need to do any of this.
-	if (host->_lookup) {
-		
-		// Save the callback if there is one at this time.
+
+	// A dequeued source can race with clearing the client and starting again.
+	if (host->_lookup == context->source) {
 		cb = host->_callback;
-		
-		// Save the type of lookup for the callback.
 		type = host->_type;
-		
-		// Save the error and client information for the callback
-		memmove(&error, &(host->_error), sizeof(error));
-		info = host->_client.info;
-		
-		// Remove the lookup from run loops and modes
+		error = host->_error;
+		client = host->_client;
+		if (cb && client.info && client.retain && client.release)
+			client.info = (void*)client.retain(client.info);
+
 		_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);
-		
-		// Invalidate the run loop source that got here
-		CFRunLoopSourceInvalidate((CFRunLoopSourceRef)(host->_lookup));
-		
-		// Release the lookup now.
+		CFRunLoopSourceInvalidate(context->source);
 		CFRelease(host->_lookup);
 		host->_lookup = NULL;
 		host->_type = _kCFNullHostInfoType;
 	}
-	
-	// Unlock the host so the callback can be made safely.
+
 	__CFSpinUnlock(&host->_lock);
-	
-	// If there is a callback, inform the client of the finish.
-	if (cb)
-		cb((CFHostRef)host, type, &error, info);
-	
-	// Go ahead and release now that the callback is done.
-	CFRelease((CFHostRef)host);
+
+	if (cb) {
+		cb((CFHostRef)host, type, &error, client.info);
+		if (client.info && client.retain && client.release)
+			client.release(client.info);
+	}
+}
+
+
+/* static */ void
+_ReleaseCancelContext(const void* info) {
+
+	const _CFHostCancelContext* context = (const _CFHostCancelContext*)info;
+	CFRelease(context->host);
+	free((void*)context);
+}
+
+
+/* static */ CFRunLoopSourceRef
+_CreateCancelSource(CFHostRef host) {
+
+	_CFHostCancelContext* context = malloc(sizeof(*context));
+	if (!context)
+		return NULL;
+
+	context->host = (CFHostRef)CFRetain(host);
+	CFRunLoopSourceContext ctxt = {0, context, NULL, _ReleaseCancelContext, NULL,
+								   NULL, NULL, NULL, NULL, _HostCancel};
+	context->source = CFRunLoopSourceCreate(CFGetAllocator(host), 0, &ctxt);
+	if (!context->source) {
+		_ReleaseCancelContext(context);
+		return NULL;
+	}
+
+	return context->source;
 }
 
 
@@ -543,7 +581,12 @@ _CreateLookup_NoLock(_CFHost* host, CFHostInfoType info, Boolean* _Radar4012176)
 
 		// If a name lookup and there is an address, create and start the lookup.
 		case kCFHostNames:
-			if (addr) host->_lookup = _CreateNameLookup(addr, host, &(host->_error));
+			if (addr) {
+				memset(&host->_error, 0, sizeof(host->_error));
+				host->_lookup = _CreateNameLookup(addr, host);
+				if (host->_lookup)
+					CFDictionaryRemoveValue(host->_info, (const void*)kCFHostNames);
+			}
 			break;
 
 		// Create a reachability check using the address or name (prefers address).
@@ -896,54 +939,119 @@ _CreateAddressLookup(CFStringRef name, CFHostInfoType info, void* context, CFStr
 }
 
 
+/* static */ const void*
+_RetainNameContext(const void* info) {
+	_CFHostNameContext* context = (_CFHostNameContext*)info;
+	OSAtomicIncrement32Barrier(&context->refcount);
+	return info;
+}
+
+
+/* static */ void
+_ReleaseNameContext(const void* info) {
+	_CFHostNameContext* context = (_CFHostNameContext*)info;
+	if (context && !OSAtomicDecrement32Barrier(&context->refcount))
+		free(context);
+}
+
+
 /* static */ CFMachPortRef
-_CreateNameLookup(CFDataRef address, void* context, CFStreamError* error) {
-	
-	mach_port_t prt = MACH_PORT_NULL;
-	CFMachPortRef result = NULL;
+_CreateNameLookup(CFDataRef address, _CFHost* host) {
 
-	CFMachPortContext ctxt = {0, (void*)context, CFRetain, CFRelease, CFCopyDescription};		
-	struct sockaddr* sa = (struct sockaddr*)CFDataGetBytePtr(address);
-		
-	// Start the async lookup
-	socklen_t len = sizeof(struct sockaddr_in);
-	if (sa->sa_family == AF_INET6) {
-		len = sizeof(struct sockaddr_in6);
+	struct sockaddr_storage storage;
+	struct sockaddr* sa = (struct sockaddr*)&storage;
+	CFIndex length = CFDataGetLength(address);
+	const CFIndex headerLength = offsetof(struct sockaddr, sa_data);
+	socklen_t len;
+	_CFHostNameContext* context;
+	CFMachPortRef result;
+	CFRunLoopSourceRef source = NULL;
+
+	host->_error.domain = kCFStreamErrorDomainNetDB;
+	// GUESS: use EAI_FAIL when the sockaddr is truncated.
+	host->_error.error = EAI_FAIL;
+	if (length < headerLength)
+		return NULL;
+
+	// CFData may have unaligned storage or include padding after the address.
+	memcpy(sa, CFDataGetBytePtr(address), headerLength);
+	switch (sa->sa_family) {
+		case AF_INET: len = sizeof(struct sockaddr_in); break;
+		case AF_INET6: len = sizeof(struct sockaddr_in6); break;
+		default:
+			host->_error.error = EAI_FAMILY;
+			return NULL;
 	}
-	error->error = getnameinfo_async_start(&prt, sa, len, 0, _GetNameInfoCallBack, (void*)context);
-	
-	// If the callback port was created, attempt to create the CFMachPort wrapper on it.
-	if (!prt ||
-		!(result = CFMachPortCreateWithPort(CFGetAllocator(address), prt, _GetNameInfoMachPortCallBack, &ctxt, NULL)))
-	{
-		
-		// Failure somewhere so setup error the proper way.  If error->error is
-		// set already, it was a netdb error.
-		if (error->error) {
-			
-			/* If it's a system error, get the real error otherwise it's a NetDB error. */
-			if (EAI_SYSTEM != error->error)
-				error->domain = (CFStreamErrorDomain)kCFStreamErrorDomainNetDB;
-			else {
-				error->error = errno;
-				error->domain = kCFStreamErrorDomainPOSIX;
-			}
-		}
-		
-		// No error set, see if errno has anything.  If so, mark the error as
-		// a POSIX error.
-		else if ((error->error = errno))
-			error->domain = (CFStreamErrorDomain)kCFStreamErrorDomainPOSIX;
-			
-		// Don't know what happened, so mark it as an internal netdb error.
-		else {
-			error->error = NETDB_INTERNAL;
-			error->domain = (CFStreamErrorDomain)kCFStreamErrorDomainNetDB;
-		}
+	if (length < (CFIndex)len)
+		return NULL;
+	memcpy(sa, CFDataGetBytePtr(address), len);
+
+	context = calloc(1, sizeof(*context));
+	if (!context) {
+		host->_error.error = EAI_MEMORY;
+		return NULL;
+	}
+	context->host = host;
+	context->refcount = 1;
+
+	host->_error.error = getnameinfo_async_start(&context->port, sa, len, 0, _GetNameInfoCallBack, host);
+	if (host->_error.error) {
+		_ReleaseNameContext(context);
+		return NULL;
 	}
 
-	// Return the CFMachPortRef
+	CFMachPortContext ctxt = {0, context, _RetainNameContext, _ReleaseNameContext, NULL};
+	result = CFMachPortCreateWithPort(CFGetAllocator(host), context->port, _GetNameInfoMachPortCallBack, &ctxt, NULL);
+	if (result)
+		source = CFMachPortCreateRunLoopSource(CFGetAllocator(host), result, 0);
+	if (!source) {
+		if (result) {
+			CFMachPortInvalidate(result);
+			CFRelease(result);
+		}
+		getnameinfo_async_cancel(context->port);
+		_ReleaseNameContext(context);
+		host->_error.error = EAI_MEMORY;
+		return NULL;
+	}
+	CFRelease(source);
+
+	host->_nameContext = context;
+	host->_error.domain = 0;
 	return result;
+}
+
+
+/* static */ void
+_DestroyNameLookup_NoLock(_CFHost* host, Boolean cancel) {
+
+	_CFHostNameContext* context = host->_nameContext;
+	CFTypeRef lookup = host->_lookup;
+
+	// The port can outlive an unscheduled host or an in-flight callout.
+	__CFSpinLock(&context->lock);
+	context->host = NULL;
+	__CFSpinUnlock(&context->lock);
+
+	host->_nameContext = NULL;
+	host->_lookup = NULL;
+	host->_type = _kCFNullHostInfoType;
+
+	_CFTypeUnscheduleFromMultipleRunLoops(lookup, host->_schedules);
+	CFMachPortInvalidate((CFMachPortRef)lookup);
+	if (cancel) {
+		getnameinfo_async_cancel(context->port);
+		// GUESS: report a cancelled reverse lookup as a POSIX cancellation.
+		host->_error.domain = kCFStreamErrorDomainPOSIX;
+		host->_error.error = ECANCELED;
+		if (host->_blockingNames) {
+			CFIndex i, count = CFArrayGetCount(host->_schedules);
+			for (i = 0; i < count; i += 2)
+				CFRunLoopWakeUp((CFRunLoopRef)CFArrayGetValueAtIndex(host->_schedules, i));
+		}
+	}
+	CFRelease(lookup);
+	_ReleaseNameContext(context);
 }
 
 
@@ -1255,114 +1363,72 @@ _GetAddrInfoMachPortCallBack(CFMachPortRef port, void* msg, CFIndex size, void* 
 _GetNameInfoCallBack(int32_t status, char *hostname, char *serv, void* ctxt) {
 
 	_CFHost* host = (_CFHost*)ctxt;
-	CFHostClientCallBack cb = NULL;
-	CFStreamError error;
-	void* info = NULL;
-	
-	// Retain here to guarantee safety really after the lookups release,
-	// but definitely before the callback.
-	CFRetain((CFHostRef)host);
-	
-	// Lock the host
-	__CFSpinLock(&host->_lock);
-	
-	// If the lookup canceled, don't need to do any of this.
-	if (host->_lookup) {
-		
-		// Make sure to toss the cached info now.
-		CFDictionaryRemoveValue(host->_info, (const void*)kCFHostNames);
-		
-		// Set the error if got one back from getnameinfo
-		if (status) {
-			
-			/* If it's a system error, get the real error. */
-			if (EAI_SYSTEM == status) {
-				host->_error.error = errno;
-				host->_error.error = kCFStreamErrorDomainPOSIX;
-			}
-			
-			else {
-				host->_error.error = status;
-				host->_error.domain = (CFStreamErrorDomain)kCFStreamErrorDomainNetDB;
-			}
-			
-			// Mark to indicate the resolution was performed.
-			CFDictionaryAddValue(host->_info, (const void*)kCFHostNames, kCFNull);
-		}
-		
-		else {
-				
-			CFAllocatorRef allocator = CFGetAllocator((CFHostRef)host);
-			
-			// Create the name from the given response.
-			CFStringRef name = CFStringCreateWithCString(allocator, hostname, kCFStringEncodingUTF8);
-			
-			// If didn't create the name, fail with out of memory.
-			if (!name) {
-				host->_error.error = ENOMEM;
-				host->_error.domain = kCFStreamErrorDomainPOSIX;
-			}
-			
-			else {
-				// Create the list to hold the name.
-				CFArrayRef names = CFArrayCreate(allocator, (const void**)(&name), 1, &kCFTypeArrayCallBacks);
-				
-				// Don't need the retain anymore
-				CFRelease(name);
-				
-				// Failed to create the list of names so mark out of memory.
-				if (!names) {
-					host->_error.error = ENOMEM;
-					host->_error.domain = kCFStreamErrorDomainPOSIX;
-				}
-				
-				// Save the list of names on the host.
-				else {
-					CFDictionaryAddValue(host->_info, (const void*)kCFHostNames, names);
-					CFRelease(names);					
-				}
-			}
-		}
-		
-		// Save the callback if there is one at this time.
-		cb = host->_callback;
-		
-		// Save the error and client information for the callback
-		memmove(&error, &(host->_error), sizeof(error));
-		info = host->_client.info;
-		
-		// Remove the lookup from run loops and modes
-		_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);
-		
-		// Go ahead and invalidate the lookup
-		CFMachPortInvalidate((CFMachPortRef)(host->_lookup));
-		
-		// Release the lookup now.
-		CFRelease(host->_lookup);
-		host->_lookup = NULL;
-		host->_type = _kCFNullHostInfoType;
-	}
-	
-	// Unlock the host so the callback can be made safely.
-	__CFSpinUnlock(&host->_lock);
+	CFAllocatorRef allocator = CFGetAllocator((CFHostRef)host);
+	CFArrayRef names = NULL;
 
-	// Release the results if there were any.
-	if (serv) free(serv);
-	if (hostname) free(hostname);
-	
-	// If there is a callback, inform the client of the finish.
-	if (cb)
-		cb((CFHostRef)host, kCFHostNames, &error, info);
-	
-	// Go ahead and release now that the callback is done.
-	CFRelease((CFHostRef)host);
+	// The Mach port callback holds the host lock while handling the reply.
+	if (!status && !hostname)
+		status = EAI_NONAME;
+	if (!status) {
+		CFStringRef name = CFStringCreateWithCString(allocator, hostname, kCFStringEncodingUTF8);
+		if (name) {
+			names = CFArrayCreate(allocator, (const void**)&name, 1, &kCFTypeArrayCallBacks);
+			CFRelease(name);
+		}
+		if (!names)
+			status = EAI_MEMORY;
+	}
+
+	host->_error.error = status;
+	host->_error.domain = status ? kCFStreamErrorDomainNetDB : 0;
+	CFDictionarySetValue(host->_info, (const void*)kCFHostNames, names ? (CFTypeRef)names : kCFNull);
+	if (names)
+		CFRelease(names);
+
+	free(serv);
+	free(hostname);
+	_DestroyNameLookup_NoLock(host, FALSE);
 }
 
 
 /* static */ void
 _GetNameInfoMachPortCallBack(CFMachPortRef port, void* msg, CFIndex size, void* info) {
-	
-	getnameinfo_async_handle_reply(msg);
+
+	_CFHostNameContext* context = (_CFHostNameContext*)info;
+	_CFHost* host;
+	CFHostClientCallBack cb = NULL;
+	CFHostClientContext client;
+	CFStreamError error;
+
+	if (size < (CFIndex)sizeof(mach_msg_header_t))
+		return;
+
+	// Try to retain the host before its destructor can detach it.
+	__CFSpinLock(&context->lock);
+	host = (_CFHost*)_CFTryRetain(context->host);
+	__CFSpinUnlock(&context->lock);
+	if (!host)
+		return;
+
+	__CFSpinLock(&host->_lock);
+	if (host->_lookup == port) {
+		getnameinfo_async_handle_reply(msg);
+		if (!host->_lookup && CFArrayGetCount(host->_schedules)) {
+			cb = host->_callback;
+			client = host->_client;
+			error = host->_error;
+			if (cb && client.info && client.retain && client.release)
+				client.info = (void*)client.retain(client.info);
+		}
+	}
+	__CFSpinUnlock(&host->_lock);
+
+	if (cb) {
+		cb((CFHostRef)host, kCFHostNames, &error, client.info);
+		if (client.info && client.retain && client.release)
+			client.release(client.info);
+	}
+	CFRelease((CFHostRef)host);
 }
 
 
@@ -2115,7 +2181,7 @@ CFHostStartInfoResolution(CFHostRef theHost, CFHostInfoType info, CFStreamError*
 		Boolean wakeup = FALSE;
 		
 		// Create lookup.  Bail if it fails.
-		if (!_CreateLookup_NoLock(host, info, &wakeup))
+		if (host->_blockingNames || !_CreateLookup_NoLock(host, info, &wakeup))
 			break;
 
 		// Async mode is complete at this point
@@ -2144,7 +2210,8 @@ CFHostStartInfoResolution(CFHostRef theHost, CFHostInfoType info, CFStreamError*
 
 		// If there is no callback, go into synchronous mode.
 		else {
-			
+			host->_blockingNames = (info == kCFHostNames);
+
 			// Unlock the host
 			__CFSpinUnlock(&(host->_lock));
 
@@ -2153,6 +2220,7 @@ CFHostStartInfoResolution(CFHostRef theHost, CFHostInfoType info, CFStreamError*
 			
 			// Lock down the host to grab the info
 			__CFSpinLock(&(host->_lock));
+			host->_blockingNames = FALSE;
 		}
 		
 	} while (0);
@@ -2240,27 +2308,20 @@ CFHostCancelInfoResolution(CFHostRef theHost, CFHostInfoType info) {
 	__CFSpinLock(&(host->_lock));
 	
 	// Make sure there is something to cancel.
-	if (host->_lookup) {
+	if (host->_lookup &&
+		(host->_type != kCFHostNames || (info == kCFHostNames && host->_nameContext))) {
 		
-		CFRunLoopSourceContext ctxt = {
-			0,								// version
-			host,							// info
-			CFRetain,						// retain
-			CFRelease,						// release
-			NULL,							// copyDescription
-			NULL,							// equal
-			NULL,							// hash
-			NULL,							// schedule
-			NULL,							// cancel
-			(void(*)(void*))(&_HostCancel)  // perform
-		};
+		if (host->_nameContext) {
+			_DestroyNameLookup_NoLock(host, TRUE);
+			host->_type = kCFHostNames;
+		} else {
+			// Remove the lookup from run loops and modes
+			_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);
 
-		// Remove the lookup from run loops and modes
-		_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);
-		
-		// Go ahead and invalidate the lookup
-		_CFTypeInvalidate(host->_lookup);
-		
+			// Go ahead and invalidate the lookup
+			_CFTypeInvalidate(host->_lookup);
+		}
+
 		// Pull the lookup out of the list in the master list.
 		if (host->_type == kCFHostAddresses) {
 			
@@ -2302,17 +2363,17 @@ CFHostCancelInfoResolution(CFHostRef theHost, CFHostInfoType info) {
 			
 			_CFMutexUnlock(_HostLock);	
 		}
-		
-		// Release the lookup now.
-		CFRelease(host->_lookup);
-		
+
+		if (host->_lookup)
+			CFRelease(host->_lookup);
+		host->_lookup = NULL;
+
 		// Create the cancel source, unless no run loop can deliver it: it
 		// would hold the host and be held by it forever.
-		if (CFArrayGetCount(host->_schedules) == 0) {
-			host->_lookup = NULL;
+		if (CFArrayGetCount(host->_schedules) && (!host->_blockingNames || host->_callback))
+			host->_lookup = _CreateCancelSource(theHost);
+		if (!host->_lookup)
 			host->_type = _kCFNullHostInfoType;
-		} else
-			host->_lookup = CFRunLoopSourceCreate(CFGetAllocator(theHost), 0, &ctxt);
 		
 		// If the cancel was created, need to schedule and signal it.
 		if (host->_lookup) {
@@ -2326,30 +2387,9 @@ CFHostCancelInfoResolution(CFHostRef theHost, CFHostInfoType info) {
 			// Signal the cancel for immediate attention.
 			CFRunLoopSourceSignal((CFRunLoopSourceRef)(host->_lookup));
 			
-			// Make sure the signal can make it through
-			for (i = 0; i < count; i += 2) {
-				
-				// Grab the run loop for checking
-				CFRunLoopRef runloop = (CFRunLoopRef)CFArrayGetValueAtIndex(schedules, i);
-				
-				// If it's sleeping, need to further check it.
-				if (CFRunLoopIsWaiting(runloop)) {
-					
-					// Grab the mode for further check
-					CFStringRef mode = CFRunLoopCopyCurrentMode(runloop);
-					
-					if (mode) {
-						
-						// If the lookup is in the right mode, need to wake up the run loop.
-						if (CFRunLoopContainsSource(runloop, (CFRunLoopSourceRef)(host->_lookup), mode)) {
-							CFRunLoopWakeUp(runloop);
-						}
-						
-						// Don't need this anymore.
-						CFRelease(mode);
-					}
-				}
-			}
+			// A run loop can go to sleep just after the source is signaled.
+			for (i = 0; i < count; i += 2)
+				CFRunLoopWakeUp((CFRunLoopRef)CFArrayGetValueAtIndex(schedules, i));
 		}
 	}
 	
@@ -2374,7 +2414,9 @@ CFHostSetClient(CFHostRef theHost, CFHostClientCallBack clientCB, CFHostClientCo
 	if (!clientCB || !clientContext) {
 		
 		// Cancel the outstanding lookup
-		if (host->_lookup) {
+		if (host->_nameContext)
+			_DestroyNameLookup_NoLock(host, TRUE);
+		else if (host->_lookup) {
 			
 			// Remove the lookup from run loops and modes
 			_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);
