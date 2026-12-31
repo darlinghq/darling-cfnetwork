@@ -1603,10 +1603,17 @@ _DNSMachPortCallBack(CFMachPortRef port, void* msg, CFIndex size, void* info) {
 }
 
 
+extern void _CFRunLoopSourceWasIntermediateStep(void);
+
 /* static */ void
 _MasterCallBack(CFHostRef theHost, CFHostInfoType typeInfo, const CFStreamError *error, CFStringRef name) {
 	
 	CFArrayRef list;
+
+	/* QUIRK: the lookup shared by all hosts of one name is not a source the clients see:
+	** CFRunLoopRunInMode() with returnAfterSourceHandled first returns for the source that calls the client. Not
+	** documented. Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/cfhost-one-source.c. */
+	_CFRunLoopSourceWasIntermediateStep();
 	
 	/* Shut down the host lookup. */
 	CFHostSetClient(theHost, NULL, NULL);
