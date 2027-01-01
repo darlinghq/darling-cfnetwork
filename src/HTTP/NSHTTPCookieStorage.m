@@ -249,8 +249,8 @@ static pthread_mutex_t sharedStorageLock = PTHREAD_MUTEX_INITIALIZER;
 
 // SPI. Whether sessions using this storage object take its accept policy over their
 // configuration's. A flag of the object, not of the CFNetwork storage it wraps: NO until set,
-// and setting it doesn't change cookieAcceptPolicy (macOS 26.7.3). Darling's sessions don't
-// apply their configuration's accept policy, so the flag doesn't change what they do.
+// and setting it doesn't change cookieAcceptPolicy (macOS 26.7.3). A session
+// with Never set skips its own check when the store takes precedence.
 - (BOOL)_overrideSessionCookieAcceptPolicy
 {
     if (_internal == nil)

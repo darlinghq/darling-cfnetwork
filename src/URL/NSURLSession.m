@@ -16,6 +16,8 @@
 #import <Foundation/NSException.h>
 #import <Foundation/NSPathUtilities.h>
 #import <Foundation/NSProcessInfo.h>
+#import <Foundation/NSDate.h>
+#import <Foundation/NSProgress.h>
 
 const int64_t NSURLSessionTransferSizeUnknown = -1LL;
 NSString* const NSURLSessionDownloadTaskResumeData = @"NSURLSessionDownloadTaskResumeData";
@@ -141,6 +143,53 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 @dynamic countOfBytesReceived, countOfBytesSent, countOfBytesExpectedToSend, countOfBytesExpectedToReceive;
 @dynamic taskDescription, state, error, priority, delegate;
 
+- (int64_t)countOfBytesClientExpectsToSend
+{
+    return [[self _settings] countOfBytesClientExpectsToSend];
+}
+
+- (void)setCountOfBytesClientExpectsToSend:(int64_t)count
+{
+    [[self _settings] setCountOfBytesClientExpectsToSend:count];
+}
+
+- (int64_t)countOfBytesClientExpectsToReceive
+{
+    return [[self _settings] countOfBytesClientExpectsToReceive];
+}
+
+- (void)setCountOfBytesClientExpectsToReceive:(int64_t)count
+{
+    [[self _settings] setCountOfBytesClientExpectsToReceive:count];
+}
+
+- (NSDate *)earliestBeginDate
+{
+    return [[self _settings] earliestBeginDate];
+}
+
+- (void)setEarliestBeginDate:(NSDate *)date
+{
+    // In-process background sessions have no scheduler or launch service.
+    [[self _settings] setEarliestBeginDate:date];
+}
+
+- (BOOL)prefersIncrementalDelivery
+{
+    return [[self _settings] prefersIncrementalDelivery];
+}
+
+- (void)setPrefersIncrementalDelivery:(BOOL)incremental
+{
+    // The delegate path already delivers each body chunk as it arrives.
+    [[self _settings] setPrefersIncrementalDelivery:incremental];
+}
+
+- (NSProgress *)progress
+{
+    return [[self _settings] progressOfTask:self];
+}
+
 - (id)copyWithZone:(NSZone *)zone
 {
     return [self retain];
@@ -151,6 +200,118 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 @implementation _NSURLSessionTaskSettings
 
 @synthesize preconnect = _preconnect, isTopLevelNavigation = _isTopLevelNavigation;
+@synthesize prefersIncrementalDelivery = _prefersIncrementalDelivery;
+@synthesize countOfBytesClientExpectsToSend = _countOfBytesClientExpectsToSend;
+@synthesize countOfBytesClientExpectsToReceive = _countOfBytesClientExpectsToReceive;
+@synthesize earliestBeginDate = _earliestBeginDate;
+
+- (id)init
+{
+    self = [super init];
+    if (self != nil)
+    {
+        _countOfBytesClientExpectsToSend = NSURLSessionTransferSizeUnknown;
+        _countOfBytesClientExpectsToReceive = NSURLSessionTransferSizeUnknown;
+    }
+    return self;
+}
+
+// QUIRK: the progress object has 100 units. Not documented. Evidence: macOS 10.14.4, 26.7.3 and 27.3 (tier 2): a request
+// without a body is 5 of them and the response 95, in proportion to the bytes that arrived. Cancelling the object cancels the
+// task and the other way round; pausing and resuming it suspend and resume the task, although it says that it is not pausable.
+// Test: tests/nsurlsession-progress.m.
+// GUESS: a request with a body is the larger part. macOS 27.3 reports nothing while the body is sent.
+enum { kProgressUnits = 100, kSmallProgressPart = 5 };
+
+- (NSProgress *)progressOfTask:(NSURLSessionTask *)task
+{
+    NSProgress *progress;
+    BOOL created = NO;
+    @synchronized(self)
+    {
+        if (_progress == nil)
+        {
+            created = YES;
+            _progress = [[NSProgress discreteProgressWithTotalUnitCount:kProgressUnits] retain];
+            _sendProgress = [[NSProgress discreteProgressWithTotalUnitCount:1] retain];
+            _receiveProgress = [[NSProgress discreteProgressWithTotalUnitCount:NSURLSessionTransferSizeUnknown] retain];
+            int64_t sendPart = [task countOfBytesExpectedToSend] != 0 ? kProgressUnits - kSmallProgressPart : kSmallProgressPart;
+            [_progress addChild:_sendProgress withPendingUnitCount:sendPart];
+            [_progress addChild:_receiveProgress withPendingUnitCount:kProgressUnits - sendPart];
+            // -finishProgress: ends the cycle with the task
+            [_progress setCancellationHandler:^{ [task cancel]; }];
+            [_progress setPausingHandler:^{ [task suspend]; }];
+            [_progress setResumingHandler:^{ [task resume]; }];
+        }
+        progress = [[_progress retain] autorelease];
+    }
+    if (created)
+    {
+        [self updateProgressOfTask:task];
+        if ([task state] == NSURLSessionTaskStateCompleted)
+            [self finishProgress:[task error] == nil];
+    }
+    return progress;
+}
+
+- (void)updateProgressOfTask:(NSURLSessionTask *)task
+{
+    NSProgress *send, *receive;
+    @synchronized(self)
+    {
+        send = [[_sendProgress retain] autorelease];
+        receive = [[_receiveProgress retain] autorelease];
+    }
+    if (send == nil)
+        return;
+    int64_t toSend = [task countOfBytesExpectedToSend];
+    if (toSend != 0)
+    {
+        [send setTotalUnitCount:toSend];
+        [send setCompletedUnitCount:[task countOfBytesSent]];
+    }
+    if ([task response] == nil)
+        return;
+    if (toSend == 0)
+        [send setCompletedUnitCount:1];
+    int64_t toReceive = [task countOfBytesExpectedToReceive];
+    if (toReceive > 0)
+        [receive setTotalUnitCount:toReceive];
+    [receive setCompletedUnitCount:[task countOfBytesReceived]];
+}
+
+- (void)finishProgress:(BOOL)complete
+{
+    NSProgress *progress;
+    @synchronized(self)
+    {
+        progress = [[_progress retain] autorelease];
+        if (complete && progress != nil)
+        {
+            NSProgress *parts[] = { _sendProgress, _receiveProgress };
+            for (int i = 0; i < 2; i++)
+            {
+                int64_t units = MAX([parts[i] completedUnitCount], 1);
+                [parts[i] setTotalUnitCount:units];
+                [parts[i] setCompletedUnitCount:units];
+            }
+        }
+    }
+    [progress setCancellationHandler:nil];
+    [progress setPausingHandler:nil];
+    [progress setResumingHandler:nil];
+}
+
+- (void)cancelProgress
+{
+    NSProgress *progress;
+    @synchronized(self)
+    {
+        progress = [[_progress retain] autorelease];
+    }
+    [progress cancel];
+}
+
 @synthesize siteForCookies = _siteForCookies, storagePartitionIdentifier = _storagePartitionIdentifier;
 @synthesize bytesPerSecondLimit = _bytesPerSecondLimit, pathToDownloadTaskFile = _pathToDownloadTaskFile;
 @synthesize hostOverride = _hostOverride, explicitCookieStorage = _explicitCookieStorage;
@@ -166,6 +327,10 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
     [_explicitCookieStorage release];
     [_effectiveConfiguration release];
     [_cookieTransformCallback release];
+    [_earliestBeginDate release];
+    [_progress release];
+    [_sendProgress release];
+    [_receiveProgress release];
     [super dealloc];
 }
 
@@ -328,6 +493,9 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 
 @end
 
+@implementation NSURLSessionStreamTask
+@end
+
 @implementation NSURLSessionWebSocketTask
 @end
 
@@ -347,6 +515,7 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
 @dynamic waitsForConnectivity, allowsExpensiveNetworkAccess, allowsConstrainedNetworkAccess, requiresDNSSECValidation;
 @dynamic multipathServiceType, shouldUseExtendedBackgroundIdleMode, sharedContainerIdentifier;
 @dynamic TLSMinimumSupportedProtocolVersion, TLSMaximumSupportedProtocolVersion;
+@dynamic allowsUltraConstrainedNetworkAccess, enablesEarlyData, usesClassicLoadingMode;
 
 + (NSURLSessionConfiguration *)defaultSessionConfiguration
 {
@@ -358,8 +527,8 @@ static const NSInteger kDefaultMaximumConnectionsPerHost = 6;
     return [configuration autorelease];
 }
 
-// No persistent cookie, credential or cache store. Sessions do not use these
-// stores yet, so the in-memory ones Apple provides are left out as well.
+// No persistent cookie, credential or cache store. The in-memory ones Apple provides are
+// left out as well, so its sessions load every response from the server.
 + (NSURLSessionConfiguration *)ephemeralSessionConfiguration
 {
     __NSCFURLSessionConfiguration *configuration = [[__NSCFURLSessionConfiguration alloc] init];
@@ -454,7 +623,13 @@ static uint16_t versionOfSSLProtocol(SSLProtocol protocol)
 @synthesize waitsForConnectivity = _waitsForConnectivity;
 @synthesize allowsExpensiveNetworkAccess = _allowsExpensiveNetworkAccess;
 @synthesize allowsConstrainedNetworkAccess = _allowsConstrainedNetworkAccess;
+// Kept only: the resolver cannot tell whether an answer was validated, and the requests are sent as without it.
 @synthesize requiresDNSSECValidation = _requiresDNSSECValidation;
+// The transport does not recognize ultra-constrained interfaces, negotiate
+// early data, or provide an alternate classic loader.
+@synthesize allowsUltraConstrainedNetworkAccess = _allowsUltraConstrainedNetworkAccess;
+@synthesize enablesEarlyData = _enablesEarlyData;
+@synthesize usesClassicLoadingMode = _usesClassicLoadingMode;
 @synthesize multipathServiceType = _multipathServiceType;
 @synthesize shouldUseExtendedBackgroundIdleMode = _shouldUseExtendedBackgroundIdleMode;
 @synthesize sharedContainerIdentifier = _sharedContainerIdentifier;
@@ -555,6 +730,9 @@ _NSURLSessionTLSVersions _NSURLSessionTLSVersionsOfConfiguration(NSURLSessionCon
     copy->_allowsExpensiveNetworkAccess = _allowsExpensiveNetworkAccess;
     copy->_allowsConstrainedNetworkAccess = _allowsConstrainedNetworkAccess;
     copy->_requiresDNSSECValidation = _requiresDNSSECValidation;
+    copy->_allowsUltraConstrainedNetworkAccess = _allowsUltraConstrainedNetworkAccess;
+    copy->_enablesEarlyData = _enablesEarlyData;
+    copy->_usesClassicLoadingMode = _usesClassicLoadingMode;
     copy->_multipathServiceType = _multipathServiceType;
     copy->_shouldUseExtendedBackgroundIdleMode = _shouldUseExtendedBackgroundIdleMode;
     copy->_sharedContainerIdentifier = [_sharedContainerIdentifier copy];
