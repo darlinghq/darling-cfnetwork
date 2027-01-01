@@ -7,6 +7,8 @@
 
 #include "CFBase.h"
 #include "CFRuntime.h"
+#include "CFNumber.h"
+#include "CFSet.h"
 #include "CFNetServices.h"
 #include "dns_sd.h"
 #include <libkern/OSAtomic.h>
@@ -15,6 +17,82 @@
 
 /* extern */ const SInt32 kCFStreamErrorDomainNetServices = 10;
 /* extern */ const SInt32 kCFStreamErrorDomainMach = 11;
+
+// The client context, held by the service and by each callback that is running
+typedef struct {
+    volatile int32_t references;
+    CFNetServiceClientCallBack callback;
+    CFNetServiceClientContext context;
+} __CFNetServiceClient;
+
+// Services and browsers are reached from their sockets, timers and run loop sources by a number that is never used
+// again, not by address: a callback that is on its way when the object dies finds nothing. Their contexts retain
+// nothing, so the last release by the client ends what is running.
+typedef struct {
+    CFRuntimeBase _base;
+    void *identifier;
+    CFIndex holds;                // how many of the retains are ours
+} __CFNetServiceObject;
+
+// CoreFoundation's retain that fails for an object that is being finalized
+extern CFTypeRef _CFTryRetain(CFTypeRef cf);
+
+static pthread_mutex_t __CFNetServiceTableLock = PTHREAD_MUTEX_INITIALIZER; // no other lock is taken under it
+static CFMutableDictionaryRef __CFNetServiceTable;
+static uintptr_t __CFNetServiceLastIdentifier;
+
+static void __CFNetServiceRegisterObject(__CFNetServiceObject *object) {
+    pthread_mutex_lock(&__CFNetServiceTableLock);
+    if (__CFNetServiceTable == NULL) {
+        __CFNetServiceTable = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    }
+    object->identifier = (void *)++__CFNetServiceLastIdentifier;
+    CFDictionarySetValue(__CFNetServiceTable, object->identifier, object);
+    pthread_mutex_unlock(&__CFNetServiceTableLock);
+}
+
+// The first thing a finalizer does
+static void __CFNetServiceForgetObject(__CFNetServiceObject *object) {
+    pthread_mutex_lock(&__CFNetServiceTableLock);
+    CFDictionaryRemoveValue(__CFNetServiceTable, object->identifier);
+    pthread_mutex_unlock(&__CFNetServiceTableLock);
+}
+
+// The object with this number, held, or NULL if it is gone
+static void *__CFNetServiceFindObject(void *identifier) {
+    pthread_mutex_lock(&__CFNetServiceTableLock);
+    __CFNetServiceObject *object = (__CFNetServiceObject *)CFDictionaryGetValue(__CFNetServiceTable, identifier);
+    if (object != NULL && _CFTryRetain(object) == NULL) {
+        object = NULL;
+    }
+    if (object != NULL) {
+        object->holds++;
+    }
+    pthread_mutex_unlock(&__CFNetServiceTableLock);
+    return object;
+}
+
+static void __CFNetServiceHold(void *cf) {
+    pthread_mutex_lock(&__CFNetServiceTableLock);
+    ((__CFNetServiceObject *)cf)->holds++;
+    CFRetain(cf);
+    pthread_mutex_unlock(&__CFNetServiceTableLock);
+}
+
+static void __CFNetServiceUnhold(void *cf) {
+    pthread_mutex_lock(&__CFNetServiceTableLock);
+    ((__CFNetServiceObject *)cf)->holds--;
+    pthread_mutex_unlock(&__CFNetServiceTableLock);
+    CFRelease(cf);
+}
+
+// Whether the client has given up all its references: then it hears nothing more
+static Boolean __CFNetServiceIsAbandoned(void *cf) {
+    pthread_mutex_lock(&__CFNetServiceTableLock);
+    Boolean abandoned = CFGetRetainCount(cf) <= ((__CFNetServiceObject *)cf)->holds;
+    pthread_mutex_unlock(&__CFNetServiceTableLock);
+    return abandoned;
+}
 
 struct __CFNetService {
     CFRuntimeBase _base;
@@ -35,9 +113,10 @@ struct __CFNetServiceMonitor {
 // running, if any (a DNS-SD browse or domain enumeration, whose socket is a source of the run loops).
 struct __CFNetServiceBrowser {
     CFRuntimeBase _base;
+    void *identifier;             // as in __CFNetServiceObject
+    CFIndex holds;
     pthread_mutex_t lock;
-    CFNetServiceBrowserClientCallBack callback;
-    CFNetServiceClientContext client;
+    __CFNetServiceClient *client; // the context, shared with the callbacks that are running
     CFMutableArrayRef loops;      // run loops and modes the browser is scheduled on, in pairs
     DNSServiceRef search;
     CFSocketRef searchSocket;
@@ -46,9 +125,37 @@ struct __CFNetServiceBrowser {
     CFRunLoopRef syncLoop;        // the run loop of a thread that waits in a synchronous search
     Boolean invalid;
     Boolean searching;
-    Boolean stopPending;          // the client is still to be told that the search was stopped
     CFStreamError stopError;      // what the client is told, and what a synchronous search ends with
+    CFMutableDataRef ended;       // the errors of the stopped searches the client is still to be told of
+    CFMutableDictionaryRef interfaces; // for each service found, the interfaces it is on
+    CFMutableArrayRef reports;    // what the replies said and the client is still to be told
+    CFMutableDataRef reportFlags; // the flags of each of them
+    Boolean moreReplies;          // the last reply announced another
+    SInt32 failure;               // the code of an error a reply reported
+    UInt32 generation;            // changes when a search ends
 };
+
+static __CFNetServiceClient *__CFNetServiceClientCreate(void *callback, const CFNetServiceClientContext *context) {
+    __CFNetServiceClient *client = malloc(sizeof(*client));
+    if (client != NULL) {
+        client->references = 1;
+        client->callback = callback;
+        client->context = *context;
+        if (client->context.info != NULL && client->context.retain != NULL) {
+            client->context.info = (void *)client->context.retain(client->context.info);
+        }
+    }
+    return client;
+}
+
+static void __CFNetServiceClientDrop(__CFNetServiceClient *client) {
+    if (client != NULL && OSAtomicDecrement32(&client->references) == 0) {
+        if (client->context.info != NULL && client->context.release != NULL) {
+            client->context.release(client->context.info);
+        }
+        free(client);
+    }
+}
 
 static void __CFNetServiceDeallocate(CFTypeRef cf) {
     struct __CFNetService *service = (struct __CFNetService *)cf;
@@ -71,6 +178,7 @@ static void __CFNetServiceBrowserInvalidate(struct __CFNetServiceBrowser *browse
 
 static void __CFNetServiceBrowserDeallocate(CFTypeRef cf) {
     struct __CFNetServiceBrowser *browser = (struct __CFNetServiceBrowser *)cf;
+    __CFNetServiceForgetObject((__CFNetServiceObject *)browser);
     __CFNetServiceBrowserInvalidate(browser);
     if (browser->loops != NULL) {
         CFRelease(browser->loops);
@@ -78,6 +186,12 @@ static void __CFNetServiceBrowserDeallocate(CFTypeRef cf) {
     if (browser->notifySource != NULL) {
         CFRunLoopSourceInvalidate(browser->notifySource);
         CFRelease(browser->notifySource);
+    }
+    CFTypeRef owned[] = { browser->interfaces, browser->ended, browser->reports, browser->reportFlags };
+    for (size_t i = 0; i < sizeof(owned) / sizeof(owned[0]); i++) {
+        if (owned[i] != NULL) {
+            CFRelease(owned[i]);
+        }
     }
     pthread_mutex_destroy(&browser->lock);
 }
@@ -247,6 +361,34 @@ static inline Boolean _CFUTF8String(const char **str, char *buffer, size_t sz, C
 
 #define BUFSIZE 256
 
+static void __CFNetServiceSetError(CFStreamError *error, CFIndex code) {
+    if (error != NULL) {
+        error->domain = kCFStreamErrorDomainNetServices;
+        error->error = (SInt32)code;
+    }
+}
+
+// CFNetwork.c has this mapping too, but only with DNS_SD_SUPPORT, which this build does not set
+static SInt32 __CFNetServiceErrorCode(DNSServiceErrorType error) {
+    switch (error) {
+    case kDNSServiceErr_NameConflict:
+        return kCFNetServicesErrorCollision;
+    case kDNSServiceErr_BadParam:
+        return kCFNetServicesErrorBadArgument;
+    default:
+        return kCFNetServicesErrorUnknown;
+    }
+}
+
+// Names come from the network and need not be UTF-8: Latin-1 takes any bytes, so there is always a string
+static CFStringRef __CFNetServiceString(const char *bytes) {
+    if (bytes == NULL) {
+        return NULL;
+    }
+    CFStringRef string = CFStringCreateWithCString(NULL, bytes, kCFStringEncodingUTF8);
+    return string != NULL ? string : CFStringCreateWithCString(NULL, bytes, kCFStringEncodingISOLatin1);
+}
+
 static void _CFNetServiceRegistered(DNSServiceRef sdRef, DNSServiceFlags flags, DNSServiceErrorType errorCode, const char *name, const char *regtype, const char *domain, void *context) {
     CFNetServiceRef theService = (CFNetServiceRef)context;
 
@@ -398,37 +540,39 @@ void CFNetServiceMonitorUnscheduleFromRunLoop(CFNetServiceMonitorRef monitor, CF
 
 #define kBrowserSyncMode CFSTR("CFNetServiceBrowserSynchronousMode")
 
-static void __CFNetServiceBrowserSetError(CFStreamError *error, CFIndex code) {
-    if (error != NULL) {
-        error->domain = kCFStreamErrorDomainNetServices;
-        error->error = (SInt32)code;
-    }
-}
-
 // Calls the client of the browser (not with the lock held, the client may call back into the browser)
 static void __CFNetServiceBrowserNotify(struct __CFNetServiceBrowser *browser, CFOptionFlags flags, CFTypeRef what, CFStreamError *error) {
     pthread_mutex_lock(&browser->lock);
-    CFNetServiceBrowserClientCallBack callback = browser->invalid ? NULL : browser->callback;
-    void *info = browser->client.info;
-    pthread_mutex_unlock(&browser->lock);
-    if (callback != NULL) {
-        CFRetain(browser);
-        callback(browser, flags, what, error, info);
-        CFRelease(browser);
+    __CFNetServiceClient *client = browser->client;
+    if (client != NULL) {
+        OSAtomicIncrement32(&client->references); // another thread may invalidate the browser during the call
     }
+    pthread_mutex_unlock(&browser->lock);
+    if (client != NULL && !__CFNetServiceIsAbandoned(browser)) {
+        __CFNetServiceHold(browser);
+        ((CFNetServiceBrowserClientCallBack)client->callback)(browser, flags, what, error, client->context.info);
+        __CFNetServiceUnhold(browser);
+    }
+    __CFNetServiceClientDrop(client);
 }
 
-// The search was stopped: the client is told once, from the run loop the browser is scheduled on
+// A search that was stopped is told to the client once, from the run loop the browser is scheduled on
 static void __CFNetServiceBrowserEnded(void *info) {
-    struct __CFNetServiceBrowser *browser = (struct __CFNetServiceBrowser *)info;
-    pthread_mutex_lock(&browser->lock);
-    Boolean pending = browser->stopPending && !browser->invalid;
-    CFStreamError stopError = browser->stopError;
-    browser->stopPending = false;
-    pthread_mutex_unlock(&browser->lock);
-    if (pending) {
-        __CFNetServiceBrowserNotify(browser, 0, NULL, &stopError);
+    struct __CFNetServiceBrowser *browser = (struct __CFNetServiceBrowser *)__CFNetServiceFindObject(info);
+    if (browser == NULL) {
+        return;
     }
+    pthread_mutex_lock(&browser->lock);
+    while (!browser->invalid && CFDataGetLength(browser->ended) > 0) {
+        CFStreamError stopError;
+        memcpy(&stopError, CFDataGetBytePtr(browser->ended), sizeof(stopError));
+        CFDataDeleteBytes(browser->ended, CFRangeMake(0, sizeof(stopError)));
+        pthread_mutex_unlock(&browser->lock);
+        __CFNetServiceBrowserNotify(browser, 0, NULL, &stopError);
+        pthread_mutex_lock(&browser->lock);
+    }
+    pthread_mutex_unlock(&browser->lock);
+    __CFNetServiceUnhold(browser);
 }
 
 static void __CFNetServiceBrowserAddSource(struct __CFNetServiceBrowser *browser, CFRunLoopSourceRef source) {
@@ -468,6 +612,12 @@ static Boolean __CFNetServiceBrowserEndSearch(struct __CFNetServiceBrowser *brow
         return false;
     }
     browser->searching = false;
+    browser->generation++;
+    CFDictionaryRemoveAllValues(browser->interfaces);
+    CFArrayRemoveAllValues(browser->reports); // pending results are discarded
+    CFDataSetLength(browser->reportFlags, 0);
+    browser->moreReplies = false;
+    browser->failure = 0;
     if (browser->searchSource != NULL) {
         __CFNetServiceBrowserRemoveSource(browser, browser->searchSource);
         CFRelease(browser->searchSource);
@@ -493,58 +643,121 @@ static void __CFNetServiceBrowserInvalidate(struct __CFNetServiceBrowser *browse
         return;
     }
     browser->invalid = true;
-    browser->stopPending = false;
+    CFDataSetLength(browser->ended, 0);
     __CFNetServiceBrowserEndSearch(browser);
     __CFNetServiceBrowserRemoveSource(browser, browser->notifySource);
     __CFNetServiceBrowserWake(browser);
     if (browser->loops != NULL) {
         CFArrayRemoveAllValues(browser->loops);
     }
-    void *info = browser->client.info;
-    CFAllocatorReleaseCallBack release = browser->client.release;
-    browser->client.info = NULL;
-    browser->client.release = NULL;
-    browser->callback = NULL;
+    __CFNetServiceClient *client = browser->client;
+    browser->client = NULL;
     pthread_mutex_unlock(&browser->lock);
-    if (info != NULL && release != NULL) {
-        release(info);
+    __CFNetServiceClientDrop(client);
+}
+
+// Records a report for the client. Called with the lock held.
+static void __CFNetServiceBrowserReport(struct __CFNetServiceBrowser *browser, CFTypeRef what, CFOptionFlags flags) {
+    CFArrayAppendValue(browser->reports, what);
+    CFDataAppendBytes(browser->reportFlags, (const UInt8 *)&flags, sizeof(flags));
+}
+
+// Tells the client what was recorded. While another reply is announced, the last report waits: only then is it known
+// whether more is coming.
+static void __CFNetServiceBrowserDeliver(struct __CFNetServiceBrowser *browser) {
+    pthread_mutex_lock(&browser->lock);
+    UInt32 generation = browser->generation;
+    while (generation == browser->generation && CFArrayGetCount(browser->reports) > (browser->moreReplies ? 1 : 0)) {
+        CFTypeRef what = CFRetain(CFArrayGetValueAtIndex(browser->reports, 0));
+        CFOptionFlags flags;
+        memcpy(&flags, CFDataGetBytePtr(browser->reportFlags), sizeof(flags));
+        CFArrayRemoveValueAtIndex(browser->reports, 0);
+        CFDataDeleteBytes(browser->reportFlags, CFRangeMake(0, sizeof(flags)));
+        if (CFArrayGetCount(browser->reports) > 0) {
+            flags |= kCFNetServiceFlagMoreComing;
+        }
+        pthread_mutex_unlock(&browser->lock);
+        CFStreamError error = { 0, 0 };
+        __CFNetServiceBrowserNotify(browser, flags, what, &error);
+        CFRelease(what);
+        pthread_mutex_lock(&browser->lock);
     }
+    pthread_mutex_unlock(&browser->lock);
 }
 
 static void __CFNetServiceBrowserSocketReady(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address, const void *data, void *info) {
-    struct __CFNetServiceBrowser *browser = (struct __CFNetServiceBrowser *)info;
-    pthread_mutex_lock(&browser->lock);
-    DNSServiceRef search = browser->search;
-    pthread_mutex_unlock(&browser->lock);
-    if (search != NULL) {
-        DNSServiceProcessResult(search);
+    struct __CFNetServiceBrowser *browser = (struct __CFNetServiceBrowser *)__CFNetServiceFindObject(info);
+    if (browser == NULL) {
+        return;
     }
+    pthread_mutex_lock(&browser->lock);
+    SInt32 failure = 0;
+    if (browser->search != NULL && browser->searchSocket == socket) {
+        DNSServiceErrorType dnsError = DNSServiceProcessResult(browser->search);
+        failure = dnsError != kDNSServiceErr_NoError ? __CFNetServiceErrorCode(dnsError) : browser->failure;
+    }
+    UInt32 generation = browser->generation;
+    if (failure != 0) {
+        browser->moreReplies = false; // nothing more comes: what was found is told first
+    }
+    pthread_mutex_unlock(&browser->lock);
+    __CFNetServiceBrowserDeliver(browser);
+    if (failure != 0 && generation == browser->generation) {
+        // A failed search is over: its socket must not stay, and the next search must be able to start
+        CFStreamError error = { kCFStreamErrorDomainNetServices, failure };
+        CFNetServiceBrowserStopSearch((CFNetServiceBrowserRef)browser, &error);
+    }
+    __CFNetServiceUnhold(browser);
 }
 
-static CFStringRef __CFNetServiceBrowserString(const char *utf8) {
-    return utf8 != NULL ? CFStringCreateWithCString(NULL, utf8, kCFStringEncodingUTF8) : NULL;
+#define kBrowserMaxServices 4096 // the network chooses how many there are
+
+// Notes on which interface a service appeared or went; true for the first appearance and the last disappearance
+static Boolean __CFNetServiceBrowserTrack(struct __CFNetServiceBrowser *browser, CFStringRef key, uint32_t interfaceIndex, Boolean add) {
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &interfaceIndex);
+    CFMutableSetRef set = (CFMutableSetRef)CFDictionaryGetValue(browser->interfaces, key);
+    Boolean report = false;
+    if (add && set != NULL) {
+        CFSetAddValue(set, number);
+    } else if (add && CFDictionaryGetCount(browser->interfaces) < kBrowserMaxServices) {
+        set = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+        CFSetAddValue(set, number);
+        CFDictionarySetValue(browser->interfaces, key, set);
+        CFRelease(set);
+        report = true;
+    } else if (!add && set != NULL) {
+        CFSetRemoveValue(set, number);
+        if (CFSetGetCount(set) == 0) {
+            CFDictionaryRemoveValue(browser->interfaces, key);
+            report = true;
+        }
+    }
+    CFRelease(number);
+    return report;
 }
 
 static void __CFNetServiceBrowserFound(DNSServiceRef sdRef, DNSServiceFlags flags, uint32_t interfaceIndex, DNSServiceErrorType errorCode,
                                        const char *name, const char *regtype, const char *domain, void *context) {
     struct __CFNetServiceBrowser *browser = (struct __CFNetServiceBrowser *)context;
-    CFStreamError error = { 0, 0 };
-    CFOptionFlags result = 0;
     if (errorCode != kDNSServiceErr_NoError) {
-        __CFNetServiceBrowserSetError(&error, kCFNetServicesErrorUnknown);
+        browser->failure = __CFNetServiceErrorCode(errorCode); // the other arguments are undefined
+        return;
     }
-    if (flags & kDNSServiceFlagsMoreComing) {
-        result |= kCFNetServiceFlagMoreComing;
+    browser->moreReplies = (flags & kDNSServiceFlagsMoreComing) != 0;
+    Boolean add = (flags & kDNSServiceFlagsAdd) != 0;
+    CFStringRef n = __CFNetServiceString(name);
+    CFStringRef t = __CFNetServiceString(regtype);
+    CFStringRef d = __CFNetServiceString(domain);
+    if (n != NULL && t != NULL && d != NULL) {
+        // The length of the name keeps the three apart
+        CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("%ld:%@%@%@"), (long)CFStringGetLength(n), n, t, d);
+        if (__CFNetServiceBrowserTrack(browser, key, interfaceIndex, add)) {
+            CFNetServiceRef service = CFNetServiceCreate(NULL, d, t, n, (UInt32)-1); // the port is not known yet
+            __CFNetServiceBrowserReport(browser, service, add ? 0 : kCFNetServiceFlagRemove);
+            CFRelease(service);
+        }
+        CFRelease(key);
     }
-    if (!(flags & kDNSServiceFlagsAdd)) {
-        result |= kCFNetServiceFlagRemove;
-    }
-    CFStringRef n = __CFNetServiceBrowserString(name);
-    CFStringRef t = __CFNetServiceBrowserString(regtype);
-    CFStringRef d = __CFNetServiceBrowserString(domain);
-    CFNetServiceRef service = CFNetServiceCreate(NULL, d, t, n, 0);
-    __CFNetServiceBrowserNotify(browser, result, service, &error);
-    if (service != NULL) CFRelease(service);
     if (n != NULL) CFRelease(n);
     if (t != NULL) CFRelease(t);
     if (d != NULL) CFRelease(d);
@@ -553,23 +766,23 @@ static void __CFNetServiceBrowserFound(DNSServiceRef sdRef, DNSServiceFlags flag
 static void __CFNetServiceBrowserFoundDomain(DNSServiceRef sdRef, DNSServiceFlags flags, uint32_t interfaceIndex, DNSServiceErrorType errorCode,
                                              const char *replyDomain, void *context) {
     struct __CFNetServiceBrowser *browser = (struct __CFNetServiceBrowser *)context;
-    CFStreamError error = { 0, 0 };
-    CFOptionFlags result = kCFNetServiceFlagIsDomain;
     if (errorCode != kDNSServiceErr_NoError) {
-        __CFNetServiceBrowserSetError(&error, kCFNetServicesErrorUnknown);
+        browser->failure = __CFNetServiceErrorCode(errorCode);
+        return;
     }
-    if (flags & kDNSServiceFlagsMoreComing) {
-        result |= kCFNetServiceFlagMoreComing;
-    }
+    browser->moreReplies = (flags & kDNSServiceFlagsMoreComing) != 0;
+    CFOptionFlags result = kCFNetServiceFlagIsDomain;
     if (flags & kDNSServiceFlagsDefault) {
         result |= kCFNetServiceFlagIsDefault;
     }
     if (!(flags & kDNSServiceFlagsAdd)) {
         result |= kCFNetServiceFlagRemove;
     }
-    CFStringRef d = __CFNetServiceBrowserString(replyDomain);
-    __CFNetServiceBrowserNotify(browser, result, d, &error);
-    if (d != NULL) CFRelease(d);
+    CFStringRef d = __CFNetServiceString(replyDomain);
+    if (d != NULL) {
+        __CFNetServiceBrowserReport(browser, d, result);
+        CFRelease(d);
+    }
 }
 
 // Starts a search: of domains (services == NULL) or of the services of a type. Asynchronous when the browser is
@@ -577,27 +790,27 @@ static void __CFNetServiceBrowserFoundDomain(DNSServiceRef sdRef, DNSServiceFlag
 static Boolean __CFNetServiceBrowserSearch(struct __CFNetServiceBrowser *browser, Boolean domains, Boolean registrationDomains,
                                            CFStringRef domain, CFStringRef serviceType, CFStreamError *error) {
     char typeBuffer[BUFSIZE];
-    char domainBuffer[BUFSIZE];
+    char domainBuffer[kDNSServiceMaxDomainName];
     const char *type = NULL;
     const char *domainName = NULL;
     if (!domains && (domain == NULL || serviceType == NULL)) {
-        __CFNetServiceBrowserSetError(error, kCFNetServicesErrorBadArgument);
+        __CFNetServiceSetError(error, kCFNetServicesErrorBadArgument);
         return false;
     }
-    if (!domains && (!_CFUTF8String(&type, typeBuffer, BUFSIZE, serviceType) || !_CFUTF8String(&domainName, domainBuffer, BUFSIZE, domain))) {
-        __CFNetServiceBrowserSetError(error, kCFNetServicesErrorBadArgument);
+    if (!domains && (!_CFUTF8String(&type, typeBuffer, BUFSIZE, serviceType) || !_CFUTF8String(&domainName, domainBuffer, sizeof(domainBuffer), domain))) {
+        __CFNetServiceSetError(error, kCFNetServicesErrorBadArgument);
         return false;
     }
 
     pthread_mutex_lock(&browser->lock);
     if (browser->invalid) {
         pthread_mutex_unlock(&browser->lock);
-        __CFNetServiceBrowserSetError(error, kCFNetServicesErrorInvalid);
+        __CFNetServiceSetError(error, kCFNetServicesErrorInvalid);
         return false;
     }
     if (browser->searching) {
         pthread_mutex_unlock(&browser->lock);
-        __CFNetServiceBrowserSetError(error, kCFNetServicesErrorInProgress);
+        __CFNetServiceSetError(error, kCFNetServicesErrorInProgress);
         return false;
     }
 
@@ -614,18 +827,17 @@ static Boolean __CFNetServiceBrowserSearch(struct __CFNetServiceBrowser *browser
     if (dnsError != kDNSServiceErr_NoError) {
         _CFNetServiceMulticastRelinquish();
         pthread_mutex_unlock(&browser->lock);
-        __CFNetServiceBrowserSetError(error, kCFNetServicesErrorUnknown);
+        __CFNetServiceSetError(error, __CFNetServiceErrorCode(dnsError));
         return false;
     }
     browser->search = search;
     browser->searching = true;
-    browser->stopPending = false;
     memset(&browser->stopError, 0, sizeof(browser->stopError));
 
     // The results arrive on the socket of the DNS-SD connection; without one there is nothing to wait for
     int fd = search != NULL ? DNSServiceRefSockFD(search) : -1;
     if (fd >= 0) {
-        CFSocketContext context = { 0, browser, NULL, NULL, NULL };
+        CFSocketContext context = { 0, browser->identifier, NULL, NULL, NULL };
         browser->searchSocket = CFSocketCreateWithNative(NULL, fd, kCFSocketReadCallBack, __CFNetServiceBrowserSocketReady, &context);
         if (browser->searchSocket != NULL) {
             // The descriptor belongs to the DNS-SD connection
@@ -647,7 +859,7 @@ static Boolean __CFNetServiceBrowserSearch(struct __CFNetServiceBrowser *browser
     if (browser->searchSource != NULL) {
         CFRunLoopAddSource(loop, browser->searchSource, kBrowserSyncMode);
     }
-    CFRetain(browser);
+    __CFNetServiceHold(browser);
     while (browser->searching && !browser->invalid) {
         pthread_mutex_unlock(&browser->lock);
         CFRunLoopRunInMode(kBrowserSyncMode, 0.5, true);
@@ -656,7 +868,7 @@ static Boolean __CFNetServiceBrowserSearch(struct __CFNetServiceBrowser *browser
     browser->syncLoop = NULL;
     CFStreamError stopError = browser->stopError;
     pthread_mutex_unlock(&browser->lock);
-    CFRelease(browser);
+    __CFNetServiceUnhold(browser);
     // The search ends with the error that the stop gave: a search that ends with one fails
     if (error != NULL) {
         *error = stopError;
@@ -675,18 +887,20 @@ CFNetServiceBrowserRef CFNetServiceBrowserCreate(CFAllocatorRef alloc, CFNetServ
     // The record is zeroed but for the runtime's header
     memset((char *)browser + sizeof(CFRuntimeBase), 0, sizeof(*browser) - sizeof(CFRuntimeBase));
     pthread_mutex_init(&browser->lock, NULL);
-    browser->callback = clientCB;
-    browser->client = *clientContext;
-    if (browser->client.info != NULL && browser->client.retain != NULL) {
-        browser->client.info = (void *)browser->client.retain(browser->client.info);
-    }
+    __CFNetServiceRegisterObject((__CFNetServiceObject *)browser);
+    browser->client = __CFNetServiceClientCreate((void *)clientCB, clientContext);
     browser->loops = CFArrayCreateMutable(alloc, 0, &kCFTypeArrayCallBacks);
+    browser->interfaces = CFDictionaryCreateMutable(alloc, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    browser->ended = CFDataCreateMutable(alloc, 0);
+    browser->reports = CFArrayCreateMutable(alloc, 0, &kCFTypeArrayCallBacks);
+    browser->reportFlags = CFDataCreateMutable(alloc, 0);
     CFRunLoopSourceContext sourceContext;
     memset(&sourceContext, 0, sizeof(sourceContext));
-    sourceContext.info = browser;
+    sourceContext.info = browser->identifier;
     sourceContext.perform = __CFNetServiceBrowserEnded;
     browser->notifySource = CFRunLoopSourceCreate(alloc, 0, &sourceContext);
-    if (browser->loops == NULL || browser->notifySource == NULL) {
+    if (browser->loops == NULL || browser->interfaces == NULL || browser->ended == NULL || browser->reports == NULL
+        || browser->reportFlags == NULL || browser->notifySource == NULL) {
         CFRelease(browser);
         return NULL;
     }
@@ -724,12 +938,12 @@ void CFNetServiceBrowserStopSearch(CFNetServiceBrowserRef browser, CFStreamError
         if (error != NULL) {
             browser->stopError = *error;
         } else {
-            __CFNetServiceBrowserSetError(&browser->stopError, kCFNetServicesErrorCancel);
+            __CFNetServiceSetError(&browser->stopError, kCFNetServicesErrorCancel);
         }
     }
     if (__CFNetServiceBrowserEndSearch(browser) && scheduled) {
         // The client hears that the search ended from its run loop
-        browser->stopPending = true;
+        CFDataAppendBytes(browser->ended, (const UInt8 *)&browser->stopError, sizeof(browser->stopError));
         CFRunLoopSourceSignal(browser->notifySource);
     }
     __CFNetServiceBrowserWake(browser);
