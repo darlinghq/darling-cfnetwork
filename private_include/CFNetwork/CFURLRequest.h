@@ -57,6 +57,8 @@ CFURLRequestNetworkServiceType CFURLRequestGetServiceType(CFURLRequestRef reques
 Boolean CFURLRequestAllowsCellularAccess(CFURLRequestRef request);
 Boolean CFURLRequestAllowsExpensiveNetworkAccess(CFURLRequestRef request);
 Boolean CFURLRequestAllowsConstrainedNetworkAccess(CFURLRequestRef request);
+__attribute__((visibility("hidden"))) Boolean _CFURLRequestAllowsUltraConstrainedNetworkAccess(CFURLRequestRef request);
+__attribute__((visibility("hidden"))) Boolean _CFURLRequestRequiresDNSSECValidation(CFURLRequestRef request);
 Boolean CFURLRequestAllowsPersistentDNS(CFURLRequestRef request);
 Boolean CFURLRequestAssumesHTTP3Capable(CFURLRequestRef request);
 CFStringRef CFURLRequestGetCookiePartitionIdentifier(CFURLRequestRef request);
@@ -85,6 +87,8 @@ Boolean CFURLRequestSetNetworkServiceType(CFMutableURLRequestRef request, CFURLR
 Boolean CFURLRequestSetAllowsCellularAccess(CFMutableURLRequestRef request, Boolean allowed);
 Boolean CFURLRequestSetAllowsExpensiveNetworkAccess(CFMutableURLRequestRef request, Boolean allowed);
 Boolean CFURLRequestSetAllowsConstrainedNetworkAccess(CFMutableURLRequestRef request, Boolean allowed);
+__attribute__((visibility("hidden"))) Boolean _CFURLRequestSetAllowsUltraConstrainedNetworkAccess(CFMutableURLRequestRef request, Boolean allowed);
+__attribute__((visibility("hidden"))) Boolean _CFURLRequestSetRequiresDNSSECValidation(CFMutableURLRequestRef request, Boolean allowed);
 Boolean CFURLRequestSetAllowsPersistentDNS(CFMutableURLRequestRef request, Boolean allowed);
 Boolean CFURLRequestSetAssumesHTTP3Capable(CFMutableURLRequestRef request, Boolean capable);
 Boolean CFURLRequestSetCookiePartitionIdentifier(CFMutableURLRequestRef request, CFStringRef identifier);

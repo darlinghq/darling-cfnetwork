@@ -57,6 +57,8 @@ struct _CFURLRequest {
     Boolean _allowCellularAccess;
     Boolean _allowsExpensiveNetworkAccess;
     Boolean _allowsConstrainedNetworkAccess;
+    Boolean _allowsUltraConstrainedNetworkAccess;
+    Boolean _requiresDNSSECValidation;
     // Stored only: no loader acts on these, nor on the partition identifier below.
     Boolean _allowsPersistentDNS;
     Boolean _assumesHTTP3Capable;
@@ -159,6 +161,8 @@ static Boolean __CFURLRequestEqual(CFTypeRef cf1, CFTypeRef cf2) {
         request1->_allowCellularAccess != request2->_allowCellularAccess ||
         request1->_allowsExpensiveNetworkAccess != request2->_allowsExpensiveNetworkAccess ||
         request1->_allowsConstrainedNetworkAccess != request2->_allowsConstrainedNetworkAccess ||
+        request1->_allowsUltraConstrainedNetworkAccess != request2->_allowsUltraConstrainedNetworkAccess ||
+        request1->_requiresDNSSECValidation != request2->_requiresDNSSECValidation ||
         // GUESS: these two and the cookie partition identifier count in
         // equality, like the network access settings above.
         request1->_allowsPersistentDNS != request2->_allowsPersistentDNS ||
@@ -308,6 +312,8 @@ CFURLRequestRef CFURLRequestCreate(CFAllocatorRef allocator, CFURLRef url, CFURL
     request->_allowCellularAccess = true;
     request->_allowsExpensiveNetworkAccess = true;
     request->_allowsConstrainedNetworkAccess = true;
+    request->_allowsUltraConstrainedNetworkAccess = false;
+    request->_requiresDNSSECValidation = false;
     request->_allowsPersistentDNS = false;
     request->_assumesHTTP3Capable = false;
     request->_attribution = CFURLRequestAttributionDeveloper;
@@ -365,6 +371,14 @@ Boolean CFURLRequestAllowsExpensiveNetworkAccess(CFURLRequestRef request) {
 
 Boolean CFURLRequestAllowsConstrainedNetworkAccess(CFURLRequestRef request) {
     return request->_allowsConstrainedNetworkAccess;
+}
+
+Boolean _CFURLRequestAllowsUltraConstrainedNetworkAccess(CFURLRequestRef request) {
+    return request->_allowsUltraConstrainedNetworkAccess;
+}
+
+Boolean _CFURLRequestRequiresDNSSECValidation(CFURLRequestRef request) {
+    return request->_requiresDNSSECValidation;
 }
 
 Boolean CFURLRequestAllowsPersistentDNS(CFURLRequestRef request) {
@@ -522,6 +536,8 @@ CFMutableURLRequestRef CFURLRequestCreateMutableCopy(CFAllocatorRef allocator, C
     newReq->_allowCellularAccess = request->_allowCellularAccess;
     newReq->_allowsExpensiveNetworkAccess = request->_allowsExpensiveNetworkAccess;
     newReq->_allowsConstrainedNetworkAccess = request->_allowsConstrainedNetworkAccess;
+    newReq->_allowsUltraConstrainedNetworkAccess = request->_allowsUltraConstrainedNetworkAccess;
+    newReq->_requiresDNSSECValidation = request->_requiresDNSSECValidation;
     newReq->_allowsPersistentDNS = request->_allowsPersistentDNS;
     newReq->_assumesHTTP3Capable = request->_assumesHTTP3Capable;
     newReq->_attribution = request->_attribution;
@@ -624,6 +640,22 @@ Boolean CFURLRequestSetAllowsConstrainedNetworkAccess(CFMutableURLRequestRef req
         return false;
     }
     request->_allowsConstrainedNetworkAccess = allowed;
+    return true;
+}
+
+Boolean _CFURLRequestSetAllowsUltraConstrainedNetworkAccess(CFMutableURLRequestRef request, Boolean allowed) {
+    if (request->_mutable == false) {
+        return false;
+    }
+    request->_allowsUltraConstrainedNetworkAccess = allowed;
+    return true;
+}
+
+Boolean _CFURLRequestSetRequiresDNSSECValidation(CFMutableURLRequestRef request, Boolean allowed) {
+    if (request->_mutable == false) {
+        return false;
+    }
+    request->_requiresDNSSECValidation = allowed;
     return true;
 }
 
@@ -1129,6 +1161,10 @@ CFURLRequestRef _CFURLRequestCreateFromParcel(CFAllocatorRef allocator, CFProper
     request->_allowsConstrainedNetworkAccess = true;
     PARCEL_GET_BOOL(parcel, request->_allowsExpensiveNetworkAccess, "allowsExpensiveNetworkAccess");
     PARCEL_GET_BOOL(parcel, request->_allowsConstrainedNetworkAccess, "allowsConstrainedNetworkAccess");
+    request->_allowsUltraConstrainedNetworkAccess = false;
+    PARCEL_GET_BOOL(parcel, request->_allowsUltraConstrainedNetworkAccess, "allowsUltraConstrainedNetworkAccess");
+    request->_requiresDNSSECValidation = false;
+    PARCEL_GET_BOOL(parcel, request->_requiresDNSSECValidation, "requiresDNSSECValidation");
     PARCEL_GET_BOOL(parcel, request->_allowsPersistentDNS, "allowsPersistentDNS");
     PARCEL_GET_BOOL(parcel, request->_assumesHTTP3Capable, "assumesHTTP3Capable");
     PARCEL_GET_RETAINED_OBJECT(parcel, CFString, request->_cookiePartitionIdentifier, "cookiePartitionIdentifier");
@@ -1176,6 +1212,8 @@ CFPropertyListRef _CFURLRequestCreateParcel(CFURLRequestRef request) {
     PARCEL_SET_BOOL(parcel, request->_allowCellularAccess, "allowCellularAccess");
     PARCEL_SET_BOOL(parcel, request->_allowsExpensiveNetworkAccess, "allowsExpensiveNetworkAccess");
     PARCEL_SET_BOOL(parcel, request->_allowsConstrainedNetworkAccess, "allowsConstrainedNetworkAccess");
+    PARCEL_SET_BOOL(parcel, request->_allowsUltraConstrainedNetworkAccess, "allowsUltraConstrainedNetworkAccess");
+    PARCEL_SET_BOOL(parcel, request->_requiresDNSSECValidation, "requiresDNSSECValidation");
     PARCEL_SET_BOOL(parcel, request->_allowsPersistentDNS, "allowsPersistentDNS");
     PARCEL_SET_BOOL(parcel, request->_assumesHTTP3Capable, "assumesHTTP3Capable");
     PARCEL_SET_OBJECT(parcel, request->_cookiePartitionIdentifier, "cookiePartitionIdentifier");
