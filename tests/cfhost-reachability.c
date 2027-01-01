@@ -4,6 +4,7 @@
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -68,8 +69,9 @@ static void hostCallback(CFHostRef host, CFHostInfoType type, const CFStreamErro
     state->calls++;
     state->error = *error;
     if (state->cancelled) {
-        EXPECT(error->error != 0, "cancel reports an error");
-        EXPECT(CFHostGetReachability(host, NULL) == NULL, "cancel publishes no flags");
+        Boolean resolved = false;
+        EXPECT(error->error == 0, "cancel reports no error");
+        EXPECT(CFHostGetReachability(host, &resolved) == NULL && resolved, "cancel publishes no flags");
     } else {
         EXPECT(error->error == 0, state->check);
         if (!error->error)
@@ -220,19 +222,34 @@ static void testInvalid(CFHostRef host, const char *check)
     if (!host)
         return;
     EXPECT(!CFHostStartInfoResolution(host, kCFHostReachability, &error), check);
-    EXPECT(error.domain == kCFStreamErrorDomainSystemConfiguration && error.error != 0, check);
+    EXPECT(error.domain == kCFStreamErrorDomainNetDB && error.error == HOST_NOT_FOUND, check);
     configure(host, &state, true);
     EXPECT(!CFHostStartInfoResolution(host, kCFHostReachability, &error), check);
-    EXPECT(error.domain == kCFStreamErrorDomainSystemConfiguration && error.error != 0, check);
+    EXPECT(error.domain == kCFStreamErrorDomainNetDB && error.error == HOST_NOT_FOUND, check);
     waitForCallbacks();
     EXPECT(state.calls == 0 && CFHostGetReachability(host, NULL) == NULL, check);
     dispose(host);
 }
 
+static void testAccepted(CFHostRef host, const char *check)
+{
+    SCNetworkReachabilityFlags flags;
+
+    printf("Checking %s\n", check);
+    EXPECT(host, check);
+    if (!host)
+        return;
+    if (start(host, check))
+        readFlags(host, &flags, check);
+    CFRelease(host);
+}
+
 static void testLifecycle(const char *name, const char *check, Boolean cancel, Boolean unschedule, Boolean drop,
                           Boolean inside, Boolean restart)
 {
-    struct callback_state state = {.check = check, .cancelled = cancel && !inside, .cancelInside = cancel && inside,
+    // A numeric name is answered at once, so cancelling it changes nothing.
+    struct callback_state state = {.check = check, .cancelled = cancel && !inside && !strcmp(name, "localhost"),
+        .cancelInside = cancel && inside,
         .unscheduleInside = unschedule && inside, .releaseInside = drop && inside, .restartInside = restart};
     CFHostRef host = hostFromName(name);
     Boolean released = false;
@@ -485,9 +502,9 @@ int main(void)
     testFlags(AF_INET, "192.0.2.1", false, "RFC 5737 TEST-NET-1 address");
 
     length = makeAddress(&storage, AF_INET6, "::1");
-    testInvalid(hostFromBytes(&storage, length - 1), "truncated IPv6 sockaddr");
+    testAccepted(hostFromBytes(&storage, length - 1), "truncated IPv6 sockaddr");
     ((struct sockaddr *)&storage)->sa_len = length + 1;
-    testInvalid(hostFromBytes(&storage, length), "sa_len larger than the CFData");
+    testAccepted(hostFromBytes(&storage, length), "sa_len larger than the CFData");
     ((struct sockaddr *)&storage)->sa_len = length - 1;
     testInvalid(hostFromBytes(&storage, length), "sa_len shorter than the family size");
     ((struct sockaddr *)&storage)->sa_len = length;

@@ -583,8 +583,12 @@ _CreateLookup_NoLock(_CFHost* host, CFHostInfoType info, Boolean* _Radar4012176)
 				if (host->_lookup)
 					CFDictionaryRemoveValue(host->_info, (const void*)kCFHostNames);
 			} else if (name) {
-				// The supplied name already answers this lookup.
-				return _CreateCompletion_NoLock(host, info, NULL, NULL);
+				// QUIRK: names of a host that only has a name cannot be looked up:
+				// the start fails with NETDB_INTERNAL. Not documented. Evidence:
+				// black-box observation on macOS 26.7.3 (tier 2).
+				// Test: tests/cfhost-names-of-name.c.
+				host->_error.domain = kCFStreamErrorDomainNetDB;
+				host->_error.error = NETDB_INTERNAL;
 			} else {
 				// GUESS: report a missing name and address as EAI_NONAME.
 				host->_error.domain = kCFStreamErrorDomainNetDB;
@@ -884,28 +888,40 @@ _CreateNameLookup(CFDataRef address, _CFHost* host) {
 	CFIndex length = CFDataGetLength(address);
 	const CFIndex headerLength = offsetof(struct sockaddr, sa_data);
 	socklen_t len;
+	CFIndex needed;
 	_CFHostLookupContext* context;
 	CFMachPortRef result;
 	CFRunLoopSourceRef source = NULL;
 
 	host->_error.domain = kCFStreamErrorDomainNetDB;
-	// GUESS: use EAI_FAIL when the sockaddr is truncated.
-	host->_error.error = EAI_FAIL;
+	// QUIRK: the errors for an unusable sockaddr (EAI_FAMILY without a family,
+	// EAI_FAIL for sa_len 0, EAI_NONAME without a whole address) and the
+	// acceptance of data that ends after the address are not documented.
+	// Evidence: black-box observation on macOS 26.7.3 with IPv4 (tier 2); the
+	// IPv6 length is inferred. Test: tests/cfhost-reachability.c.
+	host->_error.error = EAI_FAMILY;
 	if (length < headerLength)
 		return NULL;
 
 	// CFData may have unaligned storage or include padding after the address.
 	memcpy(sa, CFDataGetBytePtr(address), headerLength);
 	switch (sa->sa_family) {
-		case AF_INET: len = sizeof(struct sockaddr_in); break;
-		case AF_INET6: len = sizeof(struct sockaddr_in6); break;
+		case AF_INET: len = sizeof(struct sockaddr_in); needed = offsetof(struct sockaddr_in, sin_zero); break;
+		case AF_INET6: len = sizeof(struct sockaddr_in6); needed = offsetof(struct sockaddr_in6, sin6_scope_id); break;
 		default:
-			host->_error.error = EAI_FAMILY;
 			return NULL;
 	}
-	if (length < (CFIndex)len)
+	if (!sa->sa_len) {
+		host->_error.error = EAI_FAIL;
 		return NULL;
-	memcpy(sa, CFDataGetBytePtr(address), len);
+	}
+	if (length < needed) {
+		host->_error.error = EAI_NONAME;
+		return NULL;
+	}
+	memset(&storage, 0, sizeof(storage));
+	memcpy(sa, CFDataGetBytePtr(address), length < (CFIndex)len ? length : (CFIndex)len);
+	sa->sa_len = len;
 
 	context = calloc(1, sizeof(*context));
 	if (!context) {
@@ -962,10 +978,14 @@ _DestroyNameLookup_NoLock(_CFHost* host, Boolean cancel) {
 	CFMachPortInvalidate((CFMachPortRef)lookup);
 	if (cancel) {
 		getnameinfo_async_cancel(context->port);
-		// GUESS: report a cancelled reverse lookup as a POSIX cancellation.
-		host->_error.domain = kCFStreamErrorDomainPOSIX;
-		host->_error.error = ECANCELED;
+		// QUIRK: a cancelled asynchronous lookup still calls the client, with no
+		// error. Not documented. Evidence: black-box observation on macOS 26.7.3
+		// (tier 2). Test: tests/cfhost-reachability.c.
+		memset(&host->_error, 0, sizeof(host->_error));
 		if (host->_blocking) {
+			// GUESS: a cancelled blocking lookup fails with ECANCELED.
+			host->_error.domain = kCFStreamErrorDomainPOSIX;
+			host->_error.error = ECANCELED;
 			CFIndex i, count = CFArrayGetCount(host->_schedules);
 			for (i = 0; i < count; i += 2)
 				CFRunLoopWakeUp((CFRunLoopRef)CFArrayGetValueAtIndex(host->_schedules, i));
@@ -993,10 +1013,15 @@ _ReachabilityAddress(CFDataRef data, struct sockaddr_storage* storage) {
 		case AF_INET6: minimum = sizeof(struct sockaddr_in6); break;
 		default: return NULL;
 	}
-	if (address->sa_len < minimum || address->sa_len > sizeof(*storage) ||
-		address->sa_len > length)
+	// QUIRK: data shorter than the address is accepted (the missing bytes read
+	// as zero), as long as sa_len claims a whole address. Not documented.
+	// Evidence: black-box observation on macOS 26.7.3 (tier 2).
+	// Test: tests/cfhost-reachability.c.
+	if (address->sa_len < minimum)
 		return NULL;
-	memcpy(address, CFDataGetBytePtr(data), address->sa_len);
+	memset(storage, 0, sizeof(*storage));
+	memcpy(address, CFDataGetBytePtr(data), (size_t)length < minimum ? (size_t)length : minimum);
+	address->sa_len = minimum;
 	return address;
 }
 
@@ -1064,9 +1089,11 @@ _CreateReachabilityTarget(CFDataRef data, CFStringRef name, Boolean* immediate, 
 		CFAllocatorDeallocate(allocator, buffer);
 		return target;
 	} else {
-		// GUESS: use the SC invalid argument status for an unusable host.
-		error->domain = kCFStreamErrorDomainSystemConfiguration;
-		error->error = kSCStatusInvalidArgument;
+		// QUIRK: a host with no usable address or name fails with HOST_NOT_FOUND.
+		// Not documented. Evidence: black-box observation on macOS 26.7.3
+		// (tier 2). Test: tests/cfhost-reachability.c.
+		error->domain = kCFStreamErrorDomainNetDB;
+		error->error = HOST_NOT_FOUND;
 		return NULL;
 	}
 
@@ -1225,11 +1252,21 @@ _CancelCompletion_NoLock(_CFHost* host) {
 	if (context->cancelled)
 		return;
 
-	// GUESS: report cancellation as ECANCELED, as for reverse lookups.
-	host->_error.domain = kCFStreamErrorDomainPOSIX;
-	host->_error.error = ECANCELED;
+	// QUIRK: cancelling does not take back a result that is already known, and
+	// an asynchronous client is still called, with no error; the host then
+	// counts as resolved with no flags. Not documented. Evidence: black-box
+	// observation on macOS 26.7.3 (tier 2). Test: tests/cfhost-reachability.c.
+	if (context->ready && !context->blockingLoop && count)
+		return;
+
+	memset(&host->_error, 0, sizeof(host->_error));
+	if (context->blockingLoop) {
+		// GUESS: a cancelled blocking lookup fails with ECANCELED.
+		host->_error.domain = kCFStreamErrorDomainPOSIX;
+		host->_error.error = ECANCELED;
+	}
 	if (host->_type == kCFHostReachability)
-		CFDictionaryRemoveValue(host->_info, (const void*)kCFHostReachability);
+		CFDictionarySetValue(host->_info, (const void*)kCFHostReachability, kCFNull);
 	if (!context->blockingLoop && !count) {
 		_DestroyCompletion_NoLock(host);
 		return;
@@ -2405,6 +2442,7 @@ CFHostCancelInfoResolution(CFHostRef theHost, CFHostInfoType info) {
 		if (host->_nameContext) {
 			_DestroyNameLookup_NoLock(host, TRUE);
 			host->_type = kCFHostNames;
+			CFDictionarySetValue(host->_info, (const void*)kCFHostNames, kCFNull);
 		} else {
 			// Remove the lookup from run loops and modes
 			_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);

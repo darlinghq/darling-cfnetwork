@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Lubos Dolezel
 #include <CoreFoundation/CoreFoundation.h>
 #include <CFNetwork/CFHost.h>
+#include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -10,11 +11,6 @@
 
 static int failures;
 
-struct callback_state {
-    CFStringRef name;
-    int calls;
-};
-
 static void timedOut(int sig)
 {
     (void)sig;
@@ -23,52 +19,40 @@ static void timedOut(int sig)
     _exit(1);
 }
 
-static void checkNames(CFHostRef host, CFStringRef name)
-{
-    Boolean resolved = false;
-    CFArrayRef names = CFHostGetNames(host, &resolved);
-    EXPECT(resolved && names && CFArrayGetCount(names) > 0, "the host has resolved names");
-    if (names)
-        EXPECT(CFArrayContainsValue(names, CFRangeMake(0, CFArrayGetCount(names)), name),
-               "the supplied name remains available");
-    EXPECT(CFHostGetAddressing(host, NULL) == NULL, "the names lookup needs no address");
-}
-
 static void hostCallback(CFHostRef host, CFHostInfoType type, const CFStreamError *error, void *info)
 {
-    struct callback_state *state = info;
-    CFStringRef mode = CFRunLoopCopyCurrentMode(CFRunLoopGetCurrent());
+    (void)host;
+    (void)type;
+    (void)error;
+    ++*(int *)info;
+}
 
-    EXPECT(CFRunLoopGetCurrent() == CFRunLoopGetMain() && mode && CFEqual(mode, NAME_MODE),
-           "callback runs on the scheduled loop and mode");
-    if (mode)
-        CFRelease(mode);
-    EXPECT(type == kCFHostNames && error->error == 0, "known name completes successfully");
-    state->calls++;
-    checkNames(host, state->name);
+static void checkRefused(CFHostRef host, const char *check)
+{
+    CFStreamError error = {0, 0};
+    EXPECT(!CFHostStartInfoResolution(host, kCFHostNames, &error), check);
+    EXPECT(error.domain == kCFStreamErrorDomainNetDB && error.error == NETDB_INTERNAL, check);
 }
 
 static void testName(CFStringRef name)
 {
     CFHostRef host = CFHostCreateWithName(NULL, name);
-    struct callback_state state = {name, 0};
-    CFHostClientContext context = {0, &state, NULL, NULL, NULL};
-    CFStreamError error;
+    int calls = 0;
+    CFHostClientContext context = {0, &calls, NULL, NULL, NULL};
 
     EXPECT(host, "create a host from a name alone");
     if (!host)
         return;
 
-    EXPECT(CFHostStartInfoResolution(host, kCFHostNames, &error), "start a blocking names lookup");
-    EXPECT(error.error == 0, "blocking names lookup succeeds");
-    checkNames(host, name);
+    checkRefused(host, "a blocking names lookup of a name-only host is refused");
+    CFRelease(host);
 
+    host = CFHostCreateWithName(NULL, name);
     EXPECT(CFHostSetClient(host, hostCallback, &context), "install names callback");
-    EXPECT(CFHostStartInfoResolution(host, kCFHostNames, &error), "start names lookup before scheduling");
-    EXPECT(error.error == 0 && state.calls == 0, "asynchronous start succeeds and defers delivery");
     CFHostScheduleWithRunLoop(host, CFRunLoopGetCurrent(), NAME_MODE);
+    checkRefused(host, "an asynchronous names lookup of a name-only host is refused");
     CFRunLoopRunInMode(NAME_MODE, 0.6, false);
-    EXPECT(state.calls == 1, "the names lookup delivers once after scheduling");
+    EXPECT(calls == 0, "a refused lookup calls nothing");
     CFHostUnscheduleFromRunLoop(host, CFRunLoopGetCurrent(), NAME_MODE);
     CFHostSetClient(host, NULL, NULL);
     CFRelease(host);
