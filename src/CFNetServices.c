@@ -501,9 +501,219 @@ static void __CFNetServiceEnd(struct __CFNetService *service) {
     _CFNetServiceMulticastRelinquish();
 }
 
+// Calls the client, or the event handler of Foundation, unless the operation it is about was cancelled. Not with the
+// lock held, the client may call back into the service.
+static void __CFNetServiceNotify(struct __CFNetService *service, UInt32 generation, CFIndex event, SInt32 code) {
+    if (__CFNetServiceIsAbandoned(service)) {
+        return;
+    }
+    pthread_mutex_lock(&service->lock);
+    __CFNetServiceClient *client = service->client;
+    _CFNetServiceEventCallBack eventCallback = service->eventCallback;
+    if (generation != service->generation || client == NULL) {
+        pthread_mutex_unlock(&service->lock);
+        return;
+    }
+    // The client may replace its context while it is being called: this keeps the old one until the call returns
+    OSAtomicIncrement32(&client->references);
+    pthread_mutex_unlock(&service->lock);
+    if (event != 0) {
+        if (eventCallback != NULL) {
+            eventCallback(service, event, client->context.info);
+        }
+    } else {
+        CFStreamError error = { code != 0 ? kCFStreamErrorDomainNetServices : 0, code };
+        client->callback(service, &error, client->context.info);
+    }
+    __CFNetServiceClientDrop(client);
+}
+
+static void _CFNetServiceRegistered(DNSServiceRef sdRef, DNSServiceFlags flags, DNSServiceErrorType errorCode, const char *name, const char *regtype, const char *domain, void *context) {
+    struct __CFNetService *service = (struct __CFNetService *)context;
+    if (errorCode != kDNSServiceErr_NoError) {
+        service->failure = __CFNetServiceErrorCode(errorCode);
+    } else if (flags & kDNSServiceFlagsAdd) {
+        // The name differs from the one asked for after a clash
+        CFStringRef registeredName = __CFNetServiceString(name);
+        if (registeredName != NULL) {
+            __CFNetServiceReplace((CFTypeRef *)&service->name, registeredName);
+        }
+        if (!service->published) {
+            service->published = service->newlyPublished = true;
+        }
+    }
+}
+
+static void __CFNetServiceSocketReady(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address, const void *data, void *info);
+
+static void __CFNetServiceAddSource(struct __CFNetService *service, CFRunLoopRef loop, CFStringRef mode) {
+    CFRunLoopAddSource(loop, service->source, mode);
+    CFRunLoopWakeUp(loop);
+}
+
+// Makes the socket of the DNS-SD connection a source of the run loops of the service. Called with the lock held.
+static Boolean __CFNetServiceWatch(struct __CFNetService *service) {
+    int fd = DNSServiceRefSockFD(service->ref);
+    CFSocketContext context = { 0, service->identifier, NULL, NULL, NULL };
+    if (fd >= 0) {
+        service->socket = CFSocketCreateWithNative(NULL, fd, kCFSocketReadCallBack, __CFNetServiceSocketReady, &context);
+    }
+    if (service->socket == NULL) {
+        return false;
+    }
+    // The descriptor belongs to the DNS-SD connection
+    CFSocketSetSocketFlags(service->socket, CFSocketGetSocketFlags(service->socket) & ~kCFSocketCloseOnInvalidate);
+    service->source = CFSocketCreateRunLoopSource(NULL, service->socket, 0);
+    if (service->source == NULL) {
+        return false;
+    }
+    if (service->call != NULL && service->call->syncLoop != NULL) {
+        __CFNetServiceAddSource(service, service->call->syncLoop, kServiceSyncMode);
+    }
+    for (CFIndex i = 0; i + 1 < CFArrayGetCount(service->loops); i += 2) {
+        __CFNetServiceAddSource(service, (CFRunLoopRef)CFArrayGetValueAtIndex(service->loops, i),
+                                (CFStringRef)CFArrayGetValueAtIndex(service->loops, i + 1));
+    }
+    return true;
+}
+
+// Tells the client what the replies that were just read amount to. A synchronous call has no callbacks.
+static void __CFNetServiceDeliver(struct __CFNetService *service) {
+    pthread_mutex_lock(&service->lock);
+    Boolean synchronous = service->call != NULL;
+    CFIndex addresses = service->newAddresses;
+    Boolean published = service->newlyPublished;
+    SInt32 failure = service->failure;
+    UInt32 generation = service->generation;
+    service->newAddresses = 0;
+    service->newlyPublished = false;
+    service->failure = 0;
+    pthread_mutex_unlock(&service->lock);
+    if (!synchronous) {
+        for (CFIndex i = 0; i < addresses; i++) {
+            __CFNetServiceNotify(service, generation, 0, 0); // once for each address
+        }
+        if (published) {
+            __CFNetServiceNotify(service, generation, _kCFNetServiceEventRegistered, 0);
+        }
+    }
+    if (failure == 0) {
+        return;
+    }
+    pthread_mutex_lock(&service->lock);
+    Boolean current = generation == service->generation;
+    if (current) {
+        __CFNetServiceFail(service, failure);
+        __CFNetServiceEnd(service);
+        generation = service->generation;
+    }
+    pthread_mutex_unlock(&service->lock);
+    if (current && !synchronous) {
+        __CFNetServiceNotify(service, generation, 0, failure);
+    }
+}
+
+static void __CFNetServiceSocketReady(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address, const void *data, void *info) {
+    struct __CFNetService *service = (struct __CFNetService *)__CFNetServiceFindObject(info);
+    if (service == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&service->lock);
+    // The replies only record what they say; the client is called once the connection is no longer in use
+    if (service->ref != NULL && service->socket == socket) {
+        if (DNSServiceProcessResult(service->ref) != kDNSServiceErr_NoError) {
+            service->failure = kCFNetServicesErrorUnknown;
+        }
+    }
+    pthread_mutex_unlock(&service->lock);
+    __CFNetServiceDeliver(service);
+    __CFNetServiceUnhold(service);
+}
+
+// Takes the lock and begins an operation, unless one is running. Without a run loop the operation is synchronous.
+static Boolean __CFNetServiceBegin(struct __CFNetService *service, int operation, __CFNetServiceCall *call, CFStreamError *error) {
+    pthread_mutex_lock(&service->lock);
+    if (service->operation != kServiceIdle) {
+        pthread_mutex_unlock(&service->lock);
+        __CFNetServiceSetError(error, kCFNetServicesErrorInProgress);
+        return false;
+    }
+    service->operation = operation;
+    service->addressQuery = false;
+    memset(call, 0, sizeof(*call));
+    call->syncLoop = CFArrayGetCount(service->loops) == 0 ? CFRunLoopGetCurrent() : NULL;
+    service->call = call;
+    _CFNetServiceMulticastAquire();
+    return true;
+}
+
+// Watches the connection that was just opened and, if synchronous, runs it to its end. Releases the lock.
+static Boolean __CFNetServiceRun(struct __CFNetService *service, __CFNetServiceCall *call, CFStreamError *error) {
+    Boolean started = service->ref != NULL && __CFNetServiceWatch(service);
+    if (!started) {
+        __CFNetServiceFail(service, service->failure != 0 ? service->failure : kCFNetServicesErrorUnknown);
+        __CFNetServiceEnd(service);
+    }
+    Boolean result = started;
+    if (started && call->syncLoop == NULL) {
+        service->call = NULL; // the call returns, its record with it
+    } else if (started) {
+        UInt32 generation = service->generation;
+        __CFNetServiceHold(service);
+        while (generation == service->generation
+               && !(service->operation == kServiceResolving && CFArrayGetCount(service->addresses) > 0)) {
+            pthread_mutex_unlock(&service->lock);
+            CFRunLoopRunInMode(kServiceSyncMode, 0.5, true);
+            pthread_mutex_lock(&service->lock);
+        }
+        // Another generation means that this call was ended; what runs now, if anything, is not ours
+        result = generation == service->generation;
+        if (result) {
+            __CFNetServiceEnd(service);
+        }
+    }
+    pthread_mutex_unlock(&service->lock);
+    if (started && call->syncLoop != NULL) {
+        __CFNetServiceUnhold(service);
+    }
+    if (!result && error != NULL) {
+        *error = call->error;
+    }
+    return result;
+}
+
+static Boolean __CFNetServiceCString(CFStringRef string, char *buffer, size_t size) {
+    return string != NULL && CFStringGetCString(string, buffer, size, kCFStringEncodingUTF8);
+}
+
 Boolean CFNetServiceRegisterWithOptions(CFNetServiceRef theService, CFOptionFlags options, CFStreamError *error) {
-    __CFNetServiceSetError(error, kCFNetServicesErrorUnknown); // not implemented
-    return false;
+    char name[BUFSIZE] = "";
+    char type[BUFSIZE];
+    char domain[kDNSServiceMaxDomainName] = "";
+
+    __CFNetServiceCall call;
+    if (!__CFNetServiceBegin(theService, kServiceRegistering, &call, error)) {
+        return false;
+    }
+    // Without a name or a domain the daemon chooses one
+    if (!__CFNetServiceCString(theService->serviceType, type, sizeof(type))
+        || (theService->name != NULL && !__CFNetServiceCString(theService->name, name, sizeof(name)))
+        || (theService->domain != NULL && !__CFNetServiceCString(theService->domain, domain, sizeof(domain)))
+        || theService->port > UINT16_MAX) {
+        theService->failure = kCFNetServicesErrorBadArgument;
+    } else {
+        const void *txt = theService->txtData != NULL ? CFDataGetBytePtr(theService->txtData) : NULL;
+        uint16_t txtLength = theService->txtData != NULL ? (uint16_t)CFDataGetLength(theService->txtData) : 0;
+        DNSServiceFlags flags = (options & kCFNetServiceFlagNoAutoRename) ? kDNSServiceFlagsNoAutoRename : 0;
+        DNSServiceErrorType err = DNSServiceRegister(&theService->ref, flags, kDNSServiceInterfaceIndexAny, name, type,
+                                                     domain[0] != '\0' ? domain : NULL, NULL, htons((uint16_t)theService->port),
+                                                     txtLength, txt, &_CFNetServiceRegistered, theService);
+        if (err != kDNSServiceErr_NoError) {
+            theService->ref = NULL;
+            theService->failure = __CFNetServiceErrorCode(err);
+        }
+    }
+    return __CFNetServiceRun(theService, &call, error);
 }
 
 Boolean CFNetServiceResolveWithTimeout(CFNetServiceRef theService, CFTimeInterval timeout, CFStreamError *error) {
