@@ -13,6 +13,7 @@
 #include "dns_sd.h"
 #include <libkern/OSAtomic.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* extern */ const SInt32 kCFStreamErrorDomainNetServices = 10;
@@ -491,12 +492,119 @@ Boolean CFNetServiceSetTXTData(CFNetServiceRef theService, CFDataRef txtRecord) 
     return false;
 }
 
+// A TXT record is a run of strings, each after a byte with its length
+static Boolean __CFNetServiceTXTIsValid(const UInt8 *bytes, CFIndex length) {
+    CFIndex i = 0;
+    while (i < length) {
+        i += 1 + bytes[i];
+    }
+    return i == length;
+}
+
+// RFC 6763 6.4: a key is one or more printable ASCII characters other than '='
+static Boolean __CFNetServiceTXTKeyIsValid(const UInt8 *bytes, CFIndex length) {
+    for (CFIndex i = 0; i < length; i++) {
+        if (bytes[i] < 0x20 || bytes[i] > 0x7e || bytes[i] == '=') {
+            return false;
+        }
+    }
+    return length > 0;
+}
+
 CFDictionaryRef CFNetServiceCreateDictionaryWithTXTData(CFAllocatorRef alloc, CFDataRef txtRecord) {
-    return NULL;
+    CFIndex length = txtRecord != NULL ? CFDataGetLength(txtRecord) : 0;
+    if (txtRecord == NULL || length > UINT16_MAX || !__CFNetServiceTXTIsValid(CFDataGetBytePtr(txtRecord), length)) {
+        return NULL;
+    }
+    const UInt8 *bytes = CFDataGetBytePtr(txtRecord);
+    CFMutableDictionaryRef dictionary = CFDictionaryCreateMutable(alloc, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableSetRef seen = CFSetCreateMutable(alloc, 0, &kCFTypeSetCallBacks);
+    for (CFIndex i = 0; i < length; i += 1 + bytes[i]) {
+        const UInt8 *string = bytes + i + 1;
+        const UInt8 *equals = memchr(string, '=', bytes[i]);
+        CFIndex keyLength = equals != NULL ? equals - string : bytes[i];
+        if (!__CFNetServiceTXTKeyIsValid(string, keyLength)) {
+            continue;
+        }
+        // Case is ignored in keys, and only the first occurrence of one counts
+        UInt8 lower[255];
+        for (CFIndex j = 0; j < keyLength; j++) {
+            lower[j] = (string[j] >= 'A' && string[j] <= 'Z') ? string[j] + ('a' - 'A') : string[j];
+        }
+        CFStringRef folded = CFStringCreateWithBytes(alloc, lower, keyLength, kCFStringEncodingASCII, false);
+        if (!CFSetContainsValue(seen, folded)) {
+            CFSetAddValue(seen, folded);
+            CFStringRef key = CFStringCreateWithBytes(alloc, string, keyLength, kCFStringEncodingASCII, false);
+            CFDataRef value = CFDataCreate(alloc, equals != NULL ? equals + 1 : string, equals != NULL ? bytes[i] - keyLength - 1 : 0);
+            CFDictionarySetValue(dictionary, key, value);
+            CFRelease(key);
+            CFRelease(value);
+        }
+        CFRelease(folded);
+    }
+    CFRelease(seen);
+    return dictionary;
+}
+
+// Appends "key=value" with its length byte; false for what a TXT record cannot hold
+static Boolean __CFNetServiceTXTAppend(CFMutableDataRef record, CFTypeRef key, CFTypeRef value) {
+    UInt8 string[256];
+    CFIndex keyLength = 0;
+    if (CFGetTypeID(key) != CFStringGetTypeID()
+        || CFStringGetBytes(key, CFRangeMake(0, CFStringGetLength(key)), kCFStringEncodingASCII, 0, false,
+                            string, 254, &keyLength) != CFStringGetLength(key)
+        || !__CFNetServiceTXTKeyIsValid(string, keyLength)) {
+        return false;
+    }
+    CFDataRef data = NULL;
+    if (CFGetTypeID(value) == CFDataGetTypeID()) {
+        data = CFRetain(value);
+    } else if (CFGetTypeID(value) == CFStringGetTypeID()) {
+        data = CFStringCreateExternalRepresentation(NULL, value, kCFStringEncodingUTF8, 0);
+    }
+    if (data == NULL) {
+        return false;
+    }
+    CFIndex valueLength = CFDataGetLength(data);
+    Boolean fits = keyLength + 1 + valueLength <= 255;
+    if (fits) {
+        string[keyLength] = '=';
+        memcpy(string + keyLength + 1, CFDataGetBytePtr(data), valueLength);
+        UInt8 length = (UInt8)(keyLength + 1 + valueLength);
+        CFDataAppendBytes(record, &length, 1);
+        CFDataAppendBytes(record, string, length);
+    }
+    CFRelease(data);
+    return fits;
 }
 
 CFDataRef CFNetServiceCreateTXTDataWithDictionary(CFAllocatorRef alloc, CFDictionaryRef keyValuePairs) {
-    return NULL;
+    if (keyValuePairs == NULL) {
+        return NULL;
+    }
+    CFIndex count = CFDictionaryGetCount(keyValuePairs);
+    const void **keys = count > 0 ? malloc(2 * count * sizeof(*keys)) : NULL;
+    if (count > 0 && keys == NULL) {
+        return NULL;
+    }
+    if (count > 0) {
+        CFDictionaryGetKeysAndValues(keyValuePairs, keys, keys + count);
+    }
+    CFMutableDataRef record = CFDataCreateMutable(alloc, 0);
+    Boolean valid = true;
+    for (CFIndex i = 0; valid && i < count; i++) {
+        valid = __CFNetServiceTXTAppend(record, keys[i], keys[count + i]);
+    }
+    free(keys);
+    if (valid && count == 0) {
+        UInt8 empty = 0; // a TXT record holds at least one string
+        CFDataAppendBytes(record, &empty, 1);
+    }
+    if (!valid || CFDataGetLength(record) > UINT16_MAX) {
+        CFRelease(record);
+        return NULL;
+    }
+    return record;
 }
 
 Boolean CFNetServiceSetClient(CFNetServiceRef theService, CFNetServiceClientCallBack clientCB, CFNetServiceClientContext *clientContext) {
