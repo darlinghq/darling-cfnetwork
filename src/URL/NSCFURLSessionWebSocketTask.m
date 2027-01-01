@@ -24,6 +24,7 @@
 #import "NSCFURLSession.h"
 #import "NSURLSessionCurl.h"
 #import "NSURLSessionCurlErrors.h"
+#import "NSURLSessionWebSocketFrame.h"
 #import "NSURLRequestInternal.h"
 #import <CFNetwork/CFNSURLConnection.h>
 
@@ -66,15 +67,6 @@ enum {
     kPhaseOpen,
     kPhaseClosing,
     kPhaseFinished,
-};
-
-enum {
-    kOpcodeContinuation = 0x0,
-    kOpcodeText = 0x1,
-    kOpcodeBinary = 0x2,
-    kOpcodeClose = 0x8,
-    kOpcodePing = 0x9,
-    kOpcodePong = 0xA,
 };
 
 @interface __NSCFURLSession ()
@@ -209,11 +201,19 @@ static BOOL containsTokenIgnoringCase(NSArray *tokens, NSString *token)
     NSUInteger identifier = _nextTaskIdentifier++;
     [_lock unlock];
 
-    __NSCFURLSessionWebSocketTask *task = [[__NSCFURLSessionWebSocketTask alloc] _initWithSession:self request:request protocols:protocols identifier:identifier];
+    __NSCFURLSessionWebSocketTask *task = [[__NSCFURLSessionWebSocketTask alloc]
+        _initWithSession:self request:request protocols:protocols identifier:identifier];
 
     [_lock lock];
-    [_tasks addObject:task];
+    BOOL invalid = _invalid;
+    if (!invalid && task != nil)
+        [_tasks addObject:task];
     [_lock unlock];
+    if (invalid)
+    {
+        [task release];
+        [NSException raise:NSGenericException format:@"Task created in a session that has been invalidated"];
+    }
     return [task autorelease];
 }
 
@@ -623,38 +623,15 @@ LOCKED_GETTER(NSURLSessionWebSocketCloseCode, closeCode, _closeCode)
 - (void)_writeFrame:(int)opcode payload:(NSData *)payload handler:(void (^)(NSError *error))handler
 {
     NSUInteger length = [payload length];
-    unsigned char header[14];
-    size_t headerLength = 2;
-    header[0] = 0x80 | opcode;
-    if (length < 126)
-    {
-        header[1] = 0x80 | length;
-    }
-    else if (length <= 0xffff)
-    {
-        header[1] = 0x80 | 126;
-        header[2] = length >> 8;
-        header[3] = length;
-        headerLength = 4;
-    }
-    else
-    {
-        header[1] = 0x80 | 127;
-        for (int i = 0; i < 8; i++)
-            header[2 + i] = (uint64_t)length >> (56 - 8 * i);
-        headerLength = 10;
-    }
+    unsigned char header[WebSocketMaximumHeaderLength];
     unsigned char mask[4];
     arc4random_buf(mask, sizeof(mask));
-    memcpy(header + headerLength, mask, 4);
-    headerLength += 4;
+    size_t headerLength = _WebSocketWriteClientHeader(header, opcode, length, mask);
 
     [_output appendBytes:header length:headerLength];
     NSUInteger start = [_output length];
     [_output appendData:payload];
-    unsigned char *bytes = (unsigned char *)[_output mutableBytes] + start;
-    for (NSUInteger i = 0; i < length; i++)
-        bytes[i] ^= mask[i % 4];
+    _WebSocketMaskPayload((unsigned char *)[_output mutableBytes] + start, length, mask);
 
     if (handler != nil)
     {
@@ -986,7 +963,7 @@ LOCKED_GETTER(NSURLSessionWebSocketCloseCode, closeCode, _closeCode)
         [_response release];
         _response = [response retain];
     }
-    _NSURLSessionStoreResponseCookies(_NSURLSessionCookieStorageForRequest([_session _configurationNoCopy], [self currentRequest]), self, response);
+    _NSURLSessionStoreResponseCookies([_session _configurationNoCopy], self, response);
 
     // RFC 6455, section 4.1: what the client checks before the connection
     // counts as open.
@@ -1031,64 +1008,28 @@ LOCKED_GETTER(NSURLSessionWebSocketCloseCode, closeCode, _closeCode)
 // task ended (RFC 6455, section 5.2).
 - (BOOL)_readFrame
 {
-    NSUInteger available = [_input length];
-    const unsigned char *bytes = [_input bytes];
-    if (available < 2)
+    WebSocketFrame frame;
+    NSInteger maximum = [self maximumMessageSize];
+    size_t limit = maximum < 0 ? SIZE_MAX : (size_t)maximum;
+    WebSocketFrameResult result = _WebSocketReadServerFrame([_input bytes], [_input length],
+        _fragments != nil, [_fragments length], limit, &frame);
+    if (result == WebSocketFrameIncomplete)
         return NO;
-    BOOL fin = (bytes[0] & 0x80) != 0;
-    int reserved = (bytes[0] >> 4) & 0x7;
-    int opcode = bytes[0] & 0xf;
-    BOOL masked = (bytes[1] & 0x80) != 0;
-    uint64_t length = bytes[1] & 0x7f;
-    NSUInteger headerLength = 2;
-    if (length == 126)
-    {
-        if (available < 4)
-            return NO;
-        length = ((uint64_t)bytes[2] << 8) | bytes[3];
-        headerLength = 4;
-    }
-    else if (length == 127)
-    {
-        if (available < 10)
-            return NO;
-        length = 0;
-        for (int i = 0; i < 8; i++)
-            length = (length << 8) | bytes[2 + i];
-        headerLength = 10;
-    }
-
-    BOOL control = (opcode & 0x8) != 0;
-    BOOL knownOpcode = opcode == kOpcodeContinuation || opcode == kOpcodeText || opcode == kOpcodeBinary ||
-        opcode == kOpcodeClose || opcode == kOpcodePing || opcode == kOpcodePong;
-    // A server does not mask its frames, no extension gives the reserved bits
-    // a meaning, control frames are short and whole, and a continuation
-    // continues a message.
-    if (masked || reserved != 0 || !knownOpcode || (control && (!fin || length > 125)) ||
-        (opcode == kOpcodeContinuation && _fragments == nil) ||
-        ((opcode == kOpcodeText || opcode == kOpcodeBinary) && _fragments != nil))
+    if (result == WebSocketFrameInvalid)
     {
         [self _failWithCloseCode:NSURLSessionWebSocketCloseCodeProtocolError error:posixError(EPROTO)];
         return NO;
     }
-
-    if (!control)
+    if (result == WebSocketFrameTooLarge)
     {
-        uint64_t total = (uint64_t)[_fragments length] + length;
-        NSInteger maximum = [self maximumMessageSize];
-        if (maximum >= 0 && total > (uint64_t)maximum)
-        {
-            [self _failWithCloseCode:NSURLSessionWebSocketCloseCodeMessageTooBig error:posixError(EMSGSIZE)];
-            return NO;
-        }
-    }
-    if (available - headerLength < length)
+        [self _failWithCloseCode:NSURLSessionWebSocketCloseCodeMessageTooBig error:posixError(EMSGSIZE)];
         return NO;
+    }
 
-    NSData *payload = [_input subdataWithRange:NSMakeRange(headerLength, (NSUInteger)length)];
-    [_input replaceBytesInRange:NSMakeRange(0, headerLength + (NSUInteger)length) withBytes:NULL length:0];
+    NSData *payload = [_input subdataWithRange:NSMakeRange(frame.headerLength, frame.payloadLength)];
+    [_input replaceBytesInRange:NSMakeRange(0, frame.headerLength + frame.payloadLength) withBytes:NULL length:0];
 
-    switch (opcode)
+    switch (frame.opcode)
     {
     case kOpcodeText:
     case kOpcodeBinary:
@@ -1096,10 +1037,10 @@ LOCKED_GETTER(NSURLSessionWebSocketCloseCode, closeCode, _closeCode)
         if (_fragments == nil)
         {
             _fragments = [[NSMutableData alloc] init];
-            _fragmentOpcode = opcode;
+            _fragmentOpcode = frame.opcode;
         }
         [_fragments appendData:payload];
-        if (fin)
+        if (frame.final)
             return [self _messageComplete];
         return YES;
     case kOpcodePing:
