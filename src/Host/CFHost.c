@@ -126,7 +126,7 @@ static CONST_STRING_DECL(_kCFHostDescribeFormat, "<CFHost 0x%x>{info=%@}")
 #pragma mark CFHost struct
 #endif
 
-typedef struct _CFHostNameContext _CFHostNameContext;
+typedef struct _CFHostLookupContext _CFHostLookupContext;
 
 typedef struct {
 
@@ -141,19 +141,26 @@ typedef struct {
 	//CFMutableDictionaryRef  _lookups;		// key = CFHostInfoType and value = CFTypeRef
 	CFTypeRef				_lookup;
 	CFHostInfoType			_type;
-	_CFHostNameContext*		_nameContext;
-	Boolean					_blockingNames;
+	_CFHostLookupContext*		_nameContext;
+	_CFHostLookupContext*		_completion;
+	Boolean					_blocking;
 
 	CFMutableArrayRef		_schedules;		// List of loops and modes
 	CFHostClientCallBack	_callback;
 	CFHostClientContext		_client;
 } _CFHost;
 
-struct _CFHostNameContext {
+struct _CFHostLookupContext {
 	CFSpinLock_t lock;
 	int32_t refcount;
 	_CFHost* host;
 	mach_port_t port;
+	SCNetworkReachabilityRef target;
+	SCNetworkReachabilityFlags flags;
+	CFRunLoopRef blockingLoop;
+	Boolean ready;
+	Boolean cancelled;
+	Boolean holdsHost;
 };
 
 
@@ -185,7 +192,10 @@ static CFMachPortRef _CreateMasterAddressLookup(CFStringRef name, CFHostInfoType
 static CFTypeRef _CreateAddressLookup(CFStringRef name, CFHostInfoType info, void* context, CFStreamError* error);
 static CFMachPortRef _CreateNameLookup(CFDataRef address, _CFHost* host);
 static void _DestroyNameLookup_NoLock(_CFHost* host, Boolean cancel);
-static SCNetworkReachabilityRef _CreateReachabilityLookup(CFTypeRef thing, void* context, CFStreamError* error);
+static Boolean _CreateCompletion_NoLock(_CFHost* host, CFHostInfoType type, CFDataRef address, CFStringRef name);
+static void _DestroyCompletion_NoLock(_CFHost* host);
+static void _CompletionPerform(void* info);
+static _CFHost* _CopyLookupHost(_CFHostLookupContext* context);
 static CFMachPortRef _CreateDNSLookup(CFTypeRef thing, CFHostInfoType type, void* context, CFStreamError* error);
 
 static void _GetAddrInfoCallBack(int32_t status, struct addrinfo* res, void* ctxt);
@@ -194,8 +204,7 @@ static void _GetAddrInfoMachPortCallBack(CFMachPortRef port, void* msg, CFIndex 
 static void _GetNameInfoCallBack(int32_t status, char *hostname, char *serv, void* ctxt);
 static void _GetNameInfoMachPortCallBack(CFMachPortRef port, void* msg, CFIndex size, void* info);
 
-static void _NetworkReachabilityCallBack(SCNetworkReachabilityRef target, SCNetworkConnectionFlags flags, void* ctxt);
-static void _NetworkReachabilityByIPCallBack(_CFHost* host);
+static void _NetworkReachabilityCallBack(SCNetworkReachabilityRef target, SCNetworkReachabilityFlags flags, void* ctxt);
 
 static void _DNSCallBack(int32_t status, char *buf, uint32_t len, struct sockaddr *from, int fromlen, void *context);
 static void _DNSMachPortCallBack(CFMachPortRef port, void* msg, CFIndex size, void* info);
@@ -207,7 +216,6 @@ static void _AddressLookupPerform(_CFHost* host);
 static void _ExpireCacheEntries(void);
 
 static CFArrayRef _CFArrayCreateDeepCopy(CFAllocatorRef alloc, CFArrayRef array);
-static Boolean _IsDottedIp(CFStringRef name);
 
 
 #if 0
@@ -310,6 +318,8 @@ _HostDestroy(_CFHost* host) {
 
 	if (host->_nameContext)
 		_DestroyNameLookup_NoLock(host, TRUE);
+	if (host->_completion)
+		_DestroyCompletion_NoLock(host);
 	
 	// Release the user's context info if there is some and a release method
 	if (host->_client.info && host->_client.release)
@@ -440,42 +450,28 @@ _CreateCancelSource(CFHostRef host) {
 
 
 /* static */ Boolean
-_HostBlockUntilComplete(_CFHost* host) {
-	
-	// Assume success by default
-	Boolean result = TRUE;
-	CFRunLoopRef rl = CFRunLoopGetCurrent();
-	
-	// Schedule in the blocking mode.
-	CFHostScheduleWithRunLoop((CFHostRef)host, rl, _kCFHostBlockingMode);
-	
-	// Lock in order to check for lookup
-	__CFSpinLock(&(host->_lock));
-	
-	// Check that lookup exists.
+_HostWaitForLookup_NoLock(_CFHost* host) {
+
 	while (host->_lookup) {
-		
-		// Unlock again so the host can continue to be processed.
-		__CFSpinUnlock(&(host->_lock));
-		
-		// Run the loop in a private mode with it returning whenever a source
-		// has been handled.
+		__CFSpinUnlock(&host->_lock);
 		CFRunLoopRunInMode(_kCFHostBlockingMode, DBL_MAX, TRUE);
-		
-		// Lock again in preparation for lookup check
-		__CFSpinLock(&(host->_lock));		
+		__CFSpinLock(&host->_lock);
 	}
-	
-	// Fail if there was an error.
-	if (host->_error.error)
-		result = FALSE;
-	
-	// Unlock the host again.
-	__CFSpinUnlock(&(host->_lock));
-	
-	// Unschedule from the blocking mode
+	return host->_error.error == 0;
+}
+
+
+/* static */ Boolean
+_HostBlockUntilComplete(_CFHost* host) {
+
+	CFRunLoopRef rl = CFRunLoopGetCurrent();
+	Boolean result;
+
+	CFHostScheduleWithRunLoop((CFHostRef)host, rl, _kCFHostBlockingMode);
+	__CFSpinLock(&host->_lock);
+	result = _HostWaitForLookup_NoLock(host);
+	__CFSpinUnlock(&host->_lock);
 	CFHostUnscheduleFromRunLoop((CFHostRef)host, rl, _kCFHostBlockingMode);
-	
 	return result;
 }
 
@@ -586,94 +582,23 @@ _CreateLookup_NoLock(_CFHost* host, CFHostInfoType info, Boolean* _Radar4012176)
 				host->_lookup = _CreateNameLookup(addr, host);
 				if (host->_lookup)
 					CFDictionaryRemoveValue(host->_info, (const void*)kCFHostNames);
+			} else if (name) {
+				// QUIRK: names of a host that only has a name cannot be looked up:
+				// the start fails with NETDB_INTERNAL. Not documented. Evidence:
+				// black-box observation on macOS 26.7.3 (tier 2).
+				// Test: tests/cfhost-names-of-name.c.
+				host->_error.domain = kCFStreamErrorDomainNetDB;
+				host->_error.error = NETDB_INTERNAL;
+			} else {
+				// GUESS: report a missing name and address as EAI_NONAME.
+				host->_error.domain = kCFStreamErrorDomainNetDB;
+				host->_error.error = EAI_NONAME;
 			}
 			break;
 
-		// Create a reachability check using the address or name (prefers address).
 		case kCFHostReachability:
-			{
-				CFTypeRef use = (addr != NULL) ? (CFTypeRef)addr : (CFTypeRef)name;
-				
-				/* Create the reachability lookup. */
-				host->_lookup = _CreateReachabilityLookup(use, host, &(host->_error));
-				
-				/*
-				** <rdar://problem/3612320> Check reachability by IP address doesn't work?
-				**
-				** Reachability when created with an IP has not future trigger point in
-				** order to get the flags callback.  The behavior of the reachabilty object
-				** can not change, so as a workaround, CFHost does an immediate flags
-				** request and then creates the CFRunLoopSourceRef for the asynchronous
-				** trigger.
-				*/
-				if (host->_lookup && ((use == addr) || _IsDottedIp(use))) {
-					
-					CFRunLoopSourceContext ctxt = {
-						0,														// version
-						host,													// info
-						NULL,													// retain
-						NULL,													// release
-						NULL,													// copyDescription
-						NULL,													// equal
-						NULL,													// hash
-						NULL,													// schedule
-						NULL,													// cancel
-						(void(*)(void*))(&_NetworkReachabilityByIPCallBack)		// perform
-					};
-					
-					SCNetworkConnectionFlags flags = 0;
-					CFAllocatorRef alloc = CFGetAllocator(host);
-					
-					/* Get the flags right away for dotted IP. */
-					SCNetworkReachabilityGetFlags((SCNetworkReachabilityRef)(host->_lookup), &flags);
-					
-					/* Remove the callback that was set already. */
-					SCNetworkReachabilitySetCallback((SCNetworkReachabilityRef)(host->_lookup), NULL, NULL);
-					
-					/* Toss out the lookup because a new one will be set up. */
-					CFRelease(host->_lookup);
-					host->_lookup = NULL;
-					
-					/* Create the asynchronous source */
-					host->_lookup = CFRunLoopSourceCreate(alloc, 0, &ctxt);
+			return _CreateCompletion_NoLock(host, info, addr, name);
 
-					if (!host->_lookup) {
-						host->_error.error = ENOMEM;
-						host->_error.domain = kCFStreamErrorDomainPOSIX;
-					}
-					
-					else {
-					
-						// Create the data for hanging off the host info dictionary					
-						CFDataRef reachability = CFDataCreate(alloc, (const UInt8*)&flags, sizeof(flags));
-						
-						// Make sure to toss the cached info now.
-						CFDictionaryRemoveValue(host->_info, (const void*)kCFHostReachability);
-						
-						// If didn't create the data, fail with out of memory.
-						if (!reachability) {
-							
-							/* Release and toss the lookup. */
-							CFRelease(host->_lookup);
-							host->_lookup = NULL;
-							
-							host->_error.error = ENOMEM;
-							host->_error.domain = kCFStreamErrorDomainPOSIX;
-						}
-						
-						else {
-							// Save the reachability information
-							CFDictionaryAddValue(host->_info, (const void*)kCFHostReachability, reachability);
-							CFRelease(reachability);
-							
-							/* Signal the reachability for immediate attention. */
-							CFRunLoopSourceSignal((CFRunLoopSourceRef)(host->_lookup));
-						}
-					}
-				}
-			}
-			break;
-		
 		case 0x0000FFFC /* _kCFHostMasterAddressLookup */:
 			host->_lookup = _CreateMasterAddressLookup(name, info, host, &(host->_error));
 			break;
@@ -940,16 +865,16 @@ _CreateAddressLookup(CFStringRef name, CFHostInfoType info, void* context, CFStr
 
 
 /* static */ const void*
-_RetainNameContext(const void* info) {
-	_CFHostNameContext* context = (_CFHostNameContext*)info;
+_RetainLookupContext(const void* info) {
+	_CFHostLookupContext* context = (_CFHostLookupContext*)info;
 	OSAtomicIncrement32Barrier(&context->refcount);
 	return info;
 }
 
 
 /* static */ void
-_ReleaseNameContext(const void* info) {
-	_CFHostNameContext* context = (_CFHostNameContext*)info;
+_ReleaseLookupContext(const void* info) {
+	_CFHostLookupContext* context = (_CFHostLookupContext*)info;
 	if (context && !OSAtomicDecrement32Barrier(&context->refcount))
 		free(context);
 }
@@ -963,28 +888,40 @@ _CreateNameLookup(CFDataRef address, _CFHost* host) {
 	CFIndex length = CFDataGetLength(address);
 	const CFIndex headerLength = offsetof(struct sockaddr, sa_data);
 	socklen_t len;
-	_CFHostNameContext* context;
+	CFIndex needed;
+	_CFHostLookupContext* context;
 	CFMachPortRef result;
 	CFRunLoopSourceRef source = NULL;
 
 	host->_error.domain = kCFStreamErrorDomainNetDB;
-	// GUESS: use EAI_FAIL when the sockaddr is truncated.
-	host->_error.error = EAI_FAIL;
+	// QUIRK: the errors for an unusable sockaddr (EAI_FAMILY without a family,
+	// EAI_FAIL for sa_len 0, EAI_NONAME without a whole address) and the
+	// acceptance of data that ends after the address are not documented.
+	// Evidence: black-box observation on macOS 26.7.3 (tier 2).
+	// Test: tests/cfhost-names-of-address.c.
+	host->_error.error = EAI_FAMILY;
 	if (length < headerLength)
 		return NULL;
 
 	// CFData may have unaligned storage or include padding after the address.
 	memcpy(sa, CFDataGetBytePtr(address), headerLength);
 	switch (sa->sa_family) {
-		case AF_INET: len = sizeof(struct sockaddr_in); break;
-		case AF_INET6: len = sizeof(struct sockaddr_in6); break;
+		case AF_INET: len = sizeof(struct sockaddr_in); needed = offsetof(struct sockaddr_in, sin_zero); break;
+		case AF_INET6: len = sizeof(struct sockaddr_in6); needed = offsetof(struct sockaddr_in6, sin6_scope_id); break;
 		default:
-			host->_error.error = EAI_FAMILY;
 			return NULL;
 	}
-	if (length < (CFIndex)len)
+	if (!sa->sa_len) {
+		host->_error.error = EAI_FAIL;
 		return NULL;
-	memcpy(sa, CFDataGetBytePtr(address), len);
+	}
+	if (length < needed) {
+		host->_error.error = EAI_NONAME;
+		return NULL;
+	}
+	memset(&storage, 0, sizeof(storage));
+	memcpy(sa, CFDataGetBytePtr(address), length < (CFIndex)len ? length : (CFIndex)len);
+	sa->sa_len = len;
 
 	context = calloc(1, sizeof(*context));
 	if (!context) {
@@ -996,11 +933,11 @@ _CreateNameLookup(CFDataRef address, _CFHost* host) {
 
 	host->_error.error = getnameinfo_async_start(&context->port, sa, len, 0, _GetNameInfoCallBack, host);
 	if (host->_error.error) {
-		_ReleaseNameContext(context);
+		_ReleaseLookupContext(context);
 		return NULL;
 	}
 
-	CFMachPortContext ctxt = {0, context, _RetainNameContext, _ReleaseNameContext, NULL};
+	CFMachPortContext ctxt = {0, context, _RetainLookupContext, _ReleaseLookupContext, NULL};
 	result = CFMachPortCreateWithPort(CFGetAllocator(host), context->port, _GetNameInfoMachPortCallBack, &ctxt, NULL);
 	if (result)
 		source = CFMachPortCreateRunLoopSource(CFGetAllocator(host), result, 0);
@@ -1010,7 +947,7 @@ _CreateNameLookup(CFDataRef address, _CFHost* host) {
 			CFRelease(result);
 		}
 		getnameinfo_async_cancel(context->port);
-		_ReleaseNameContext(context);
+		_ReleaseLookupContext(context);
 		host->_error.error = EAI_MEMORY;
 		return NULL;
 	}
@@ -1025,7 +962,7 @@ _CreateNameLookup(CFDataRef address, _CFHost* host) {
 /* static */ void
 _DestroyNameLookup_NoLock(_CFHost* host, Boolean cancel) {
 
-	_CFHostNameContext* context = host->_nameContext;
+	_CFHostLookupContext* context = host->_nameContext;
 	CFTypeRef lookup = host->_lookup;
 
 	// The port can outlive an unscheduled host or an in-flight callout.
@@ -1041,93 +978,303 @@ _DestroyNameLookup_NoLock(_CFHost* host, Boolean cancel) {
 	CFMachPortInvalidate((CFMachPortRef)lookup);
 	if (cancel) {
 		getnameinfo_async_cancel(context->port);
-		// GUESS: report a cancelled reverse lookup as a POSIX cancellation.
-		host->_error.domain = kCFStreamErrorDomainPOSIX;
-		host->_error.error = ECANCELED;
-		if (host->_blockingNames) {
+		// QUIRK: a cancelled asynchronous lookup still calls the client, with no
+		// error. Not documented. Evidence: black-box observation on macOS 26.7.3
+		// (tier 2). Test: tests/cfhost-reachability.c.
+		memset(&host->_error, 0, sizeof(host->_error));
+		if (host->_blocking) {
+			// GUESS: a cancelled blocking lookup fails with ECANCELED.
+			host->_error.domain = kCFStreamErrorDomainPOSIX;
+			host->_error.error = ECANCELED;
 			CFIndex i, count = CFArrayGetCount(host->_schedules);
 			for (i = 0; i < count; i += 2)
 				CFRunLoopWakeUp((CFRunLoopRef)CFArrayGetValueAtIndex(host->_schedules, i));
 		}
 	}
 	CFRelease(lookup);
-	_ReleaseNameContext(context);
+	_ReleaseLookupContext(context);
+}
+
+
+/* static */ const struct sockaddr*
+_ReachabilityAddress(CFDataRef data, struct sockaddr_storage* storage) {
+
+	struct sockaddr* address = (struct sockaddr*)storage;
+	CFIndex length = CFDataGetLength(data);
+	const CFIndex header = offsetof(struct sockaddr, sa_data);
+	size_t minimum;
+
+	// The bytes may be unaligned, and the length byte is untrusted.
+	if (length < header)
+		return NULL;
+	memcpy(address, CFDataGetBytePtr(data), header);
+	switch (address->sa_family) {
+		case AF_INET: minimum = sizeof(struct sockaddr_in); break;
+		case AF_INET6: minimum = sizeof(struct sockaddr_in6); break;
+		default: return NULL;
+	}
+	// QUIRK: data shorter than the address is accepted (the missing bytes read
+	// as zero), as long as sa_len claims a whole address. Not documented.
+	// Evidence: black-box observation on macOS 26.7.3 (tier 2).
+	// Test: tests/cfhost-reachability.c.
+	if (address->sa_len < minimum)
+		return NULL;
+	memset(storage, 0, sizeof(*storage));
+	memcpy(address, CFDataGetBytePtr(data), (size_t)length < minimum ? (size_t)length : minimum);
+	address->sa_len = minimum;
+	return address;
+}
+
+
+/* static */ CFStreamError
+_ReachabilityError(int previous) {
+
+	int status = SCError();
+	// GUESS: use the generic SC failure if no fresh status is observable.
+	CFStreamError error = {kCFStreamErrorDomainSystemConfiguration,
+						   status && status != previous ? status : kSCStatusFailed};
+	return error;
 }
 
 
 /* static */ SCNetworkReachabilityRef
-_CreateReachabilityLookup(CFTypeRef thing, void* context, CFStreamError* error) {
-	
-	SCNetworkReachabilityRef result = NULL;
-	
-	// If the passed in argument is a CFData, create the reachability object
-	// with the address.
-	if (CFGetTypeID(thing) == CFDataGetTypeID()) {
-		result = SCNetworkReachabilityCreateWithAddress(CFGetAllocator(thing),
-														(struct sockaddr*)CFDataGetBytePtr((CFDataRef)thing));
-	}
-	
-	// A CFStringRef means to create a reachability object by name.
-	else {
-		UInt8* buffer;
-		CFAllocatorRef allocator = CFGetAllocator(thing);
-		CFIndex converted, length = CFStringGetLength((CFStringRef)thing);
-		
-		// Get the bytes of the conversion
-		buffer =  _CFStringGetOrCreateCString(allocator, (CFStringRef)thing, NULL, &converted, kCFStringEncodingUTF8);
-		
-		// If the buffer failed to create, set the error and bail.
-		if (!buffer) {
-			
-			// Set the no memory error.
-			error->error = ENOMEM;
-			error->domain = kCFStreamErrorDomainPOSIX;
-			
-			// Bail
-			return result;
-		}
-		
-		// See if all the bytes got converted.
-		if (converted != length) {
-			
-			// If not, this amounts to a host not found error.  This is to primarily
-			// deal with embedded bad characters in host names coming from URL's
-			// (e.g. www.apple.com%00www.notapple.com).
+_CreateReachabilityTarget(CFDataRef data, CFStringRef name, Boolean* immediate, CFStreamError* error) {
+
+	struct sockaddr_storage storage;
+	const struct sockaddr* address = data ? _ReachabilityAddress(data, &storage) : NULL;
+	SCNetworkReachabilityRef target;
+	int previous;
+
+	*immediate = TRUE;
+	if (address) {
+		previous = SCError();
+		target = SCNetworkReachabilityCreateWithAddress(CFGetAllocator(data), address);
+	} else if (name && CFStringGetLength(name)) {
+		CFAllocatorRef allocator = CFGetAllocator(name);
+		CFIndex length = CFStringGetLength(name);
+		CFRange range = CFRangeMake(0, length);
+		CFIndex bytes;
+		char* buffer;
+		struct addrinfo hints = {0};
+		struct addrinfo* numeric = NULL;
+
+		if (CFStringGetBytes(name, range, kCFStringEncodingUTF8, 0, FALSE, NULL, 0, &bytes) != length) {
+			error->domain = kCFStreamErrorDomainNetDB;
 			error->error = HOST_NOT_FOUND;
-			error->domain = (CFStreamErrorDomain)kCFStreamErrorDomainNetDB;
+			return NULL;
 		}
-		
-		// Got a good name to send to lookup.
-		else {
-			
-			// Create the reachability lookup
-			result = SCNetworkReachabilityCreateWithName(allocator, (const char*)buffer);
+		buffer = CFAllocatorAllocate(allocator, bytes + 1, 0);
+		if (!buffer) {
+			error->domain = kCFStreamErrorDomainPOSIX;
+			error->error = ENOMEM;
+			return NULL;
 		}
-		
-		// Release the buffer that was allocated for the name
+		if (!CFStringGetCString(name, buffer, bytes + 1, kCFStringEncodingUTF8) ||
+			strlen(buffer) != (size_t)bytes) {
+			CFAllocatorDeallocate(allocator, buffer);
+			error->domain = kCFStreamErrorDomainNetDB;
+			error->error = HOST_NOT_FOUND;
+			return NULL;
+		}
+
+		hints.ai_flags = AI_NUMERICHOST;
+		*immediate = getaddrinfo(buffer, NULL, &hints, &numeric) == 0;
+		if (numeric)
+			freeaddrinfo(numeric);
+
+		previous = SCError();
+		target = SCNetworkReachabilityCreateWithName(allocator, buffer);
+		if (!target)
+			*error = _ReachabilityError(previous);
 		CFAllocatorDeallocate(allocator, buffer);
+		return target;
+	} else {
+		// QUIRK: a host with no usable address or name fails with HOST_NOT_FOUND.
+		// Not documented. Evidence: black-box observation on macOS 26.7.3
+		// (tier 2). Test: tests/cfhost-reachability.c.
+		error->domain = kCFStreamErrorDomainNetDB;
+		error->error = HOST_NOT_FOUND;
+		return NULL;
 	}
-	
-	// If the reachability object was created, need to set the callback context.
-	if (result) {
-		SCNetworkReachabilityContext ctxt = {0, (void*)context, CFRetain, CFRelease, CFCopyDescription};
-		
-		// Set the callback information
-		SCNetworkReachabilitySetCallback(result, _NetworkReachabilityCallBack, &ctxt);
+
+	if (!target)
+		*error = _ReachabilityError(previous);
+	return target;
+}
+
+
+/* static */ Boolean
+_CreateCompletion_NoLock(_CFHost* host, CFHostInfoType type, CFDataRef address, CFStringRef name) {
+
+	_CFHostLookupContext* context = calloc(1, sizeof(*context));
+	SCNetworkReachabilityContext scContext = {0, context, _RetainLookupContext, _ReleaseLookupContext, NULL};
+	CFRunLoopSourceContext sourceContext = {0, context, _RetainLookupContext, _ReleaseLookupContext,
+										  NULL, NULL, NULL, NULL, NULL, _CompletionPerform};
+	int previous;
+
+	memset(&host->_error, 0, sizeof(host->_error));
+	if (!context)
+		goto noMemory;
+	context->host = host;
+	context->refcount = 1;
+	context->ready = TRUE;
+
+	if (type == kCFHostReachability) {
+		CFDictionaryRemoveValue(host->_info, (const void*)kCFHostReachability);
+		context->target = _CreateReachabilityTarget(address, name, &context->ready, &host->_error);
+		if (!context->target)
+			goto failed;
+
+		previous = SCError();
+		if (context->ready) {
+			if (!SCNetworkReachabilityGetFlags(context->target, &context->flags)) {
+				host->_error = _ReachabilityError(previous);
+				goto failed;
+			}
+			CFRelease(context->target);
+			context->target = NULL;
+		} else if (!SCNetworkReachabilitySetCallback(context->target, _NetworkReachabilityCallBack, &scContext)) {
+			host->_error = _ReachabilityError(previous);
+			goto failed;
+		}
 	}
-	
-	// If no reachability was created, make sure the error is set.
-	else if (!error->error) {
-		
-		// Set it to errno
-		error->error = errno;
-		
-		// If errno was set, place in the POSIX error domain.
-		if (error->error)
-			error->domain = (CFStreamErrorDomain)kCFStreamErrorDomainPOSIX;
+
+	host->_lookup = CFRunLoopSourceCreate(CFGetAllocator(host), 0, &sourceContext);
+	if (!host->_lookup)
+		goto noMemory;
+	host->_type = type;
+	host->_completion = context;
+	return TRUE;
+
+noMemory:
+	host->_error.domain = kCFStreamErrorDomainPOSIX;
+	host->_error.error = ENOMEM;
+failed:
+	if (context && context->target) {
+		SCNetworkReachabilitySetCallback(context->target, NULL, NULL);
+		CFRelease(context->target);
 	}
-	
-	return result;
+	_ReleaseLookupContext(context);
+	return FALSE;
+}
+
+
+/* static */ Boolean
+_ScheduleCompletion_NoLock(_CFHost* host, CFRunLoopRef rl, CFStringRef mode) {
+
+	SCNetworkReachabilityRef target = host->_completion->target;
+
+	if (target) {
+		int previous = SCError();
+		if (!SCNetworkReachabilityScheduleWithRunLoop(target, rl, mode)) {
+			host->_error = _ReachabilityError(previous);
+			return FALSE;
+		}
+	}
+	CFRunLoopAddSource(rl, (CFRunLoopSourceRef)host->_lookup, mode);
+	return TRUE;
+}
+
+
+/* static */ void
+_StopReachability_NoLock(_CFHost* host, CFIndex count) {
+
+	_CFHostLookupContext* context = host->_completion;
+	SCNetworkReachabilityRef target = context->target;
+	CFIndex i;
+
+	if (!target)
+		return;
+	context->target = NULL;
+	SCNetworkReachabilitySetCallback(target, NULL, NULL);
+	if (context->blockingLoop)
+		SCNetworkReachabilityUnscheduleFromRunLoop(target, context->blockingLoop, _kCFHostBlockingMode);
+	else {
+		for (i = 0; i < count; i += 2)
+			SCNetworkReachabilityUnscheduleFromRunLoop(target,
+				(CFRunLoopRef)CFArrayGetValueAtIndex(host->_schedules, i),
+				(CFStringRef)CFArrayGetValueAtIndex(host->_schedules, i + 1));
+	}
+	CFRelease(target);
+}
+
+
+/* static */ void
+_SignalCompletion_NoLock(_CFHost* host) {
+
+	_CFHostLookupContext* context = host->_completion;
+	CFIndex i, count = CFArrayGetCount(host->_schedules);
+
+	// Keep a queued reply alive while there is a run loop to deliver it.
+	if (!context->blockingLoop && count && !context->holdsHost) {
+		CFRetain((CFHostRef)host);
+		context->holdsHost = TRUE;
+	}
+	CFRunLoopSourceSignal((CFRunLoopSourceRef)host->_lookup);
+	if (context->blockingLoop)
+		CFRunLoopWakeUp(context->blockingLoop);
+	else {
+		for (i = 0; i < count; i += 2)
+			CFRunLoopWakeUp((CFRunLoopRef)CFArrayGetValueAtIndex(host->_schedules, i));
+	}
+}
+
+
+/* static */ void
+_DestroyCompletion_NoLock(_CFHost* host) {
+
+	_CFHostLookupContext* context = host->_completion;
+	CFRunLoopSourceRef source = (CFRunLoopSourceRef)host->_lookup;
+	Boolean holdsHost = context->holdsHost;
+
+	// A dequeued callback may still own the context after the lookup ends.
+	__CFSpinLock(&context->lock);
+	context->host = NULL;
+	__CFSpinUnlock(&context->lock);
+	_StopReachability_NoLock(host, CFArrayGetCount(host->_schedules));
+	host->_lookup = NULL;
+	host->_type = _kCFNullHostInfoType;
+	host->_completion = NULL;
+	CFRunLoopSourceInvalidate(source);
+	CFRelease(source);
+	_ReleaseLookupContext(context);
+	if (holdsHost)
+		CFRelease((CFHostRef)host);
+}
+
+
+/* static */ void
+_CancelCompletion_NoLock(_CFHost* host) {
+
+	_CFHostLookupContext* context = host->_completion;
+	CFIndex count = CFArrayGetCount(host->_schedules);
+
+	if (context->cancelled)
+		return;
+
+	// QUIRK: cancelling does not take back a result that is already known, and
+	// an asynchronous client is still called, with no error; the host then
+	// counts as resolved with no flags. Not documented. Evidence: black-box
+	// observation on macOS 26.7.3 (tier 2). Test: tests/cfhost-reachability.c.
+	if (context->ready && !context->blockingLoop && count)
+		return;
+
+	memset(&host->_error, 0, sizeof(host->_error));
+	if (context->blockingLoop) {
+		// GUESS: a cancelled blocking lookup fails with ECANCELED.
+		host->_error.domain = kCFStreamErrorDomainPOSIX;
+		host->_error.error = ECANCELED;
+	}
+	if (host->_type == kCFHostReachability)
+		CFDictionarySetValue(host->_info, (const void*)kCFHostReachability, kCFNull);
+	if (!context->blockingLoop && !count) {
+		_DestroyCompletion_NoLock(host);
+		return;
+	}
+	_StopReachability_NoLock(host, count);
+	context->cancelled = TRUE;
+	context->ready = TRUE;
+	_SignalCompletion_NoLock(host);
 }
 
 
@@ -1394,7 +1541,7 @@ _GetNameInfoCallBack(int32_t status, char *hostname, char *serv, void* ctxt) {
 /* static */ void
 _GetNameInfoMachPortCallBack(CFMachPortRef port, void* msg, CFIndex size, void* info) {
 
-	_CFHostNameContext* context = (_CFHostNameContext*)info;
+	_CFHostLookupContext* context = (_CFHostLookupContext*)info;
 	_CFHost* host;
 	CFHostClientCallBack cb = NULL;
 	CFHostClientContext client;
@@ -1403,10 +1550,7 @@ _GetNameInfoMachPortCallBack(CFMachPortRef port, void* msg, CFIndex size, void* 
 	if (size < (CFIndex)sizeof(mach_msg_header_t))
 		return;
 
-	// Try to retain the host before its destructor can detach it.
-	__CFSpinLock(&context->lock);
-	host = (_CFHost*)_CFTryRetain(context->host);
-	__CFSpinUnlock(&context->lock);
+	host = _CopyLookupHost(context);
 	if (!host)
 		return;
 
@@ -1432,117 +1576,101 @@ _GetNameInfoMachPortCallBack(CFMachPortRef port, void* msg, CFIndex size, void* 
 }
 
 
+/* static */ _CFHost*
+_CopyLookupHost(_CFHostLookupContext* context) {
+
+	_CFHost* host;
+
+	// Try to retain the host before its destructor can detach it.
+	__CFSpinLock(&context->lock);
+	host = context->host ? (_CFHost*)_CFTryRetain(context->host) : NULL;
+	__CFSpinUnlock(&context->lock);
+	return host;
+}
+
+
 /* static */ void
-_NetworkReachabilityCallBack(SCNetworkReachabilityRef target, SCNetworkConnectionFlags flags, void* ctxt) {
-	
-	_CFHost* host = (_CFHost*)ctxt;
-	CFHostClientCallBack cb = NULL;
-	CFStreamError error;
-	void* info = NULL;
-	
-	// Retain here to guarantee safety really after the lookups release,
-	// but definitely before the callback.
-	CFRetain((CFHostRef)host);
-	
-	// Lock the host
+_NetworkReachabilityCallBack(SCNetworkReachabilityRef target, SCNetworkReachabilityFlags flags, void* info) {
+
+	_CFHostLookupContext* context = (_CFHostLookupContext*)info;
+	_CFHost* host = _CopyLookupHost(context);
+	Boolean deliver = FALSE;
+
+	if (!host)
+		return;
+
 	__CFSpinLock(&host->_lock);
-	
-	// If the lookup canceled, don't need to do any of this.
-	if (host->_lookup) {
-		
-		// Create the data for hanging off the host info dictionary
-		CFDataRef reachability = CFDataCreate(CFGetAllocator(target), (const UInt8*)&flags, sizeof(flags));
-		
-		// Make sure to toss the cached info now.
-		CFDictionaryRemoveValue(host->_info, (const void*)kCFHostReachability);
-		
-		// If didn't create the data, fail with out of memory.
-		if (!reachability) {
-			host->_error.error = ENOMEM;
-			host->_error.domain = kCFStreamErrorDomainPOSIX;
-		}
-		
-		else {
-			// Save the reachability information
-			CFDictionaryAddValue(host->_info, (const void*)kCFHostReachability, reachability);
-			CFRelease(reachability);
-		}
-		
-		// Save the callback if there is one at this time.
-		cb = host->_callback;
-		
-		// Save the error and client information for the callback
-		memmove(&error, &(host->_error), sizeof(error));
-		info = host->_client.info;
-		
-		// Remove the lookup from run loops and modes
-		_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);
-		
-		// "Invalidate" the reachability object by removing the client
-		SCNetworkReachabilitySetCallback((SCNetworkReachabilityRef)(host->_lookup), NULL, NULL);
-		
-		// Release the lookup now.
-		CFRelease(host->_lookup);
-		host->_lookup = NULL;
-		host->_type = _kCFNullHostInfoType;
+	if (host->_completion == context && context->target == target && !context->ready) {
+		context->ready = TRUE;
+		context->flags = flags;
+		_StopReachability_NoLock(host, CFArrayGetCount(host->_schedules));
+		deliver = TRUE;
 	}
-	
-	// Unlock the host so the callback can be made safely.
 	__CFSpinUnlock(&host->_lock);
-	
-	// If there is a callback, inform the client of the finish.
-	if (cb)
-		cb((CFHostRef)host, kCFHostReachability, &error, info);
-	
-	// Go ahead and release now that the callback is done.
+
+	// The SC callout is already on a run loop, so try to deliver there.
+	if (deliver)
+		_CompletionPerform(context);
 	CFRelease((CFHostRef)host);
 }
 
 
 /* static */ void
-_NetworkReachabilityByIPCallBack(_CFHost* host) {
-	
+_CompletionPerform(void* info) {
+
+	_CFHostLookupContext* context = (_CFHostLookupContext*)info;
+	_CFHost* host = _CopyLookupHost(context);
 	CFHostClientCallBack cb = NULL;
+	CFHostClientContext client;
 	CFStreamError error;
-	void* info = NULL;
-	
-	// Retain here to guarantee safety really after the lookups release,
-	// but definitely before the callback.
-	CFRetain((CFHostRef)host);
-	
-	// Lock the host
+	CFHostInfoType type;
+	CFRunLoopRef rl;
+	CFStringRef mode;
+
+	if (!host)
+		return;
+
+	rl = CFRunLoopGetCurrent();
+	mode = CFRunLoopCopyCurrentMode(rl);
 	__CFSpinLock(&host->_lock);
-	
-	// If the lookup canceled, don't need to do any of this.
-	if (host->_lookup) {
-		
-		// Save the callback if there is one at this time.
-		cb = host->_callback;
-		
-		// Save the error and client information for the callback
-		memmove(&error, &(host->_error), sizeof(error));
-		info = host->_client.info;
-		
-		// Remove the lookup from run loops and modes
-		_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);
-		
-		// Invalidate the run loop source that got here
-		CFRunLoopSourceInvalidate((CFRunLoopSourceRef)(host->_lookup));
-		
-		// Release the lookup now.
-		CFRelease(host->_lookup);
-		host->_lookup = NULL;
-		host->_type = _kCFNullHostInfoType;
+	if (host->_completion == context && context->ready) {
+		if (mode && CFRunLoopContainsSource(rl, (CFRunLoopSourceRef)host->_lookup, mode)) {
+			type = host->_type;
+			if (type == kCFHostReachability && !context->cancelled) {
+				CFDataRef data = NULL;
+				if (!host->_error.error) {
+					data = CFDataCreate(CFGetAllocator(host), (const UInt8*)&context->flags, sizeof(context->flags));
+					if (!data) {
+						host->_error.domain = kCFStreamErrorDomainPOSIX;
+						host->_error.error = ENOMEM;
+					}
+				}
+				CFDictionarySetValue(host->_info, (const void*)type, data ? (CFTypeRef)data : kCFNull);
+				if (data)
+					CFRelease(data);
+			}
+			error = host->_error;
+			if (!context->blockingLoop) {
+				cb = host->_callback;
+				client = host->_client;
+				if (cb && client.info && client.retain && client.release)
+					client.info = (void*)client.retain(client.info);
+			}
+			_DestroyCompletion_NoLock(host);
+		} else {
+			// A removed mode may have taken the signal before losing its source.
+			_SignalCompletion_NoLock(host);
+		}
 	}
-	
-	// Unlock the host so the callback can be made safely.
 	__CFSpinUnlock(&host->_lock);
-	
-	// If there is a callback, inform the client of the finish.
-	if (cb)
-		cb((CFHostRef)host, kCFHostReachability, &error, info);
-	
-	// Go ahead and release now that the callback is done.
+
+	if (mode)
+		CFRelease(mode);
+	if (cb) {
+		cb((CFHostRef)host, type, &error, client.info);
+		if (client.info && client.retain && client.release)
+			client.release(client.info);
+	}
 	CFRelease((CFHostRef)host);
 }
 
@@ -2012,44 +2140,6 @@ _CFArrayCreateDeepCopy(CFAllocatorRef alloc, CFArrayRef array) {
 }
 
 
-/* static */ Boolean
-_IsDottedIp(CFStringRef name) {
-	
-	Boolean result = FALSE;
-	UInt8 stack_buffer[1024];
-	UInt8* buffer = stack_buffer;
-	CFIndex length = sizeof(stack_buffer);
-	CFAllocatorRef alloc = CFGetAllocator(name);
-
-	buffer = _CFStringGetOrCreateCString(alloc, name, buffer, &length, kCFStringEncodingASCII);
-
-	if (buffer) {
-	
-		struct addrinfo hints;
-		struct addrinfo* results = NULL;
-		
-		memset(&hints, 0, sizeof(hints));
-		hints.ai_flags = AI_NUMERICHOST;
-		
-		if (!getaddrinfo((const char*)buffer, NULL, &hints, &results)) {
-			
-			if (results) {
-			
-				if (results->ai_addr)
-					result = TRUE;
-
-				freeaddrinfo(results);
-			}
-		}
-	}
-	
-	if (buffer != stack_buffer)
-		CFAllocatorDeallocate(alloc, buffer);
-	
-	return result;
-}
-
-
 #if 0
 #pragma mark -
 #pragma mark Extern Function Definitions (API)
@@ -2181,8 +2271,42 @@ CFHostStartInfoResolution(CFHostRef theHost, CFHostInfoType info, CFStreamError*
 		Boolean wakeup = FALSE;
 		
 		// Create lookup.  Bail if it fails.
-		if (host->_blockingNames || !_CreateLookup_NoLock(host, info, &wakeup))
+		if (host->_blocking || !_CreateLookup_NoLock(host, info, &wakeup))
 			break;
+
+		if (host->_completion) {
+			if (host->_callback) {
+				CFIndex i, count = CFArrayGetCount(host->_schedules);
+				for (i = 0; i < count; i += 2) {
+					if (!_ScheduleCompletion_NoLock(host,
+						(CFRunLoopRef)CFArrayGetValueAtIndex(host->_schedules, i),
+						(CFStringRef)CFArrayGetValueAtIndex(host->_schedules, i + 1)))
+						break;
+				}
+				if (i != count) {
+					_StopReachability_NoLock(host, i);
+					_DestroyCompletion_NoLock(host);
+					break;
+				}
+				if (host->_completion->ready)
+					_SignalCompletion_NoLock(host);
+				result = TRUE;
+			} else {
+				CFRunLoopRef rl = CFRunLoopGetCurrent();
+				if (!_ScheduleCompletion_NoLock(host, rl, _kCFHostBlockingMode)) {
+					_StopReachability_NoLock(host, 0);
+					_DestroyCompletion_NoLock(host);
+					break;
+				}
+				host->_completion->blockingLoop = rl;
+				host->_blocking = TRUE;
+				if (host->_completion->ready)
+					_SignalCompletion_NoLock(host);
+				result = _HostWaitForLookup_NoLock(host);
+				host->_blocking = FALSE;
+			}
+			break;
+		}
 
 		// Async mode is complete at this point
 		if (host->_callback) {
@@ -2210,7 +2334,7 @@ CFHostStartInfoResolution(CFHostRef theHost, CFHostInfoType info, CFStreamError*
 
 		// If there is no callback, go into synchronous mode.
 		else {
-			host->_blockingNames = (info == kCFHostNames);
+			host->_blocking = (info == kCFHostNames);
 
 			// Unlock the host
 			__CFSpinUnlock(&(host->_lock));
@@ -2220,7 +2344,7 @@ CFHostStartInfoResolution(CFHostRef theHost, CFHostInfoType info, CFStreamError*
 			
 			// Lock down the host to grab the info
 			__CFSpinLock(&(host->_lock));
-			host->_blockingNames = FALSE;
+			host->_blocking = FALSE;
 		}
 		
 	} while (0);
@@ -2307,13 +2431,18 @@ CFHostCancelInfoResolution(CFHostRef theHost, CFHostInfoType info) {
 	// Lock down the host
 	__CFSpinLock(&(host->_lock));
 	
+	if (host->_completion) {
+		if (host->_type == info)
+			_CancelCompletion_NoLock(host);
+	}
 	// Make sure there is something to cancel.
-	if (host->_lookup &&
+	else if (host->_lookup &&
 		(host->_type != kCFHostNames || (info == kCFHostNames && host->_nameContext))) {
 		
 		if (host->_nameContext) {
 			_DestroyNameLookup_NoLock(host, TRUE);
 			host->_type = kCFHostNames;
+			CFDictionarySetValue(host->_info, (const void*)kCFHostNames, kCFNull);
 		} else {
 			// Remove the lookup from run loops and modes
 			_CFTypeUnscheduleFromMultipleRunLoops(host->_lookup, host->_schedules);
@@ -2370,7 +2499,7 @@ CFHostCancelInfoResolution(CFHostRef theHost, CFHostInfoType info) {
 
 		// Create the cancel source, unless no run loop can deliver it: it
 		// would hold the host and be held by it forever.
-		if (CFArrayGetCount(host->_schedules) && (!host->_blockingNames || host->_callback))
+		if (CFArrayGetCount(host->_schedules) && (!host->_blocking || host->_callback))
 			host->_lookup = _CreateCancelSource(theHost);
 		if (!host->_lookup)
 			host->_type = _kCFNullHostInfoType;
@@ -2414,7 +2543,12 @@ CFHostSetClient(CFHostRef theHost, CFHostClientCallBack clientCB, CFHostClientCo
 	if (!clientCB || !clientContext) {
 		
 		// Cancel the outstanding lookup
-		if (host->_nameContext)
+		if (host->_completion) {
+			if (host->_completion->blockingLoop)
+				_CancelCompletion_NoLock(host);
+			else
+				_DestroyCompletion_NoLock(host);
+		} else if (host->_nameContext)
 			_DestroyNameLookup_NoLock(host, TRUE);
 		else if (host->_lookup) {
 			
@@ -2483,7 +2617,7 @@ CFHostSetClient(CFHostRef theHost, CFHostClientCallBack clientCB, CFHostClientCo
 		// Schedule any lookup on the run loops and modes if it hasn't been scheduled
 		// already.  If there had previously been a callback, the lookup will have
 		// already been scheduled.
-		if (!host->_callback && host->_lookup)
+		if (!host->_callback && host->_lookup && !host->_completion)
 			_CFTypeScheduleOnMultipleRunLoops(host->_lookup, host->_schedules);
 		
 		// Save the client's new callback
@@ -2515,8 +2649,18 @@ CFHostScheduleWithRunLoop(CFHostRef theHost, CFRunLoopRef runLoop, CFStringRef r
 	/* Try adding the schedule to the list.  If it's added, need to do more work. */
 	if (_SchedulesAddRunLoopAndMode(host->_schedules, runLoop, runLoopMode)) {
 
-		/* If there is a current lookup, need to schedule it. */
-		if (host->_lookup) {
+		if (host->_completion) {
+			if (!host->_completion->blockingLoop) {
+				if (!_ScheduleCompletion_NoLock(host, runLoop, runLoopMode)) {
+					// The void schedule API reports a late failure through the client.
+					_StopReachability_NoLock(host, CFArrayGetCount(host->_schedules) - 2);
+					CFRunLoopAddSource(runLoop, (CFRunLoopSourceRef)host->_lookup, runLoopMode);
+					host->_completion->ready = TRUE;
+				}
+				if (host->_completion->ready)
+					_SignalCompletion_NoLock(host);
+			}
+		} else if (host->_lookup) {
 			_CFTypeScheduleOnRunLoop(host->_lookup, runLoop, runLoopMode);
 		}
 	}
@@ -2537,8 +2681,22 @@ CFHostUnscheduleFromRunLoop(CFHostRef theHost, CFRunLoopRef runLoop, CFStringRef
 	/* Try to remove the schedule from the list.  If it is removed, need to do more. */
 	if (_SchedulesRemoveRunLoopAndMode(host->_schedules, runLoop, runLoopMode)) {
 
-		/* If there is a current lookup, need to unschedule it. */
-		if (host->_lookup) {
+		if (host->_completion) {
+			_CFHostLookupContext* context = host->_completion;
+			if (!context->blockingLoop) {
+				CFRunLoopRemoveSource(runLoop, (CFRunLoopSourceRef)host->_lookup, runLoopMode);
+				if (context->target)
+					SCNetworkReachabilityUnscheduleFromRunLoop(context->target, runLoop, runLoopMode);
+				if (!CFArrayGetCount(host->_schedules)) {
+					if (context->cancelled)
+						_DestroyCompletion_NoLock(host);
+					else if (context->holdsHost) {
+						context->holdsHost = FALSE;
+						CFRelease(theHost);
+					}
+				}
+			}
+		} else if (host->_lookup) {
 			_CFTypeUnscheduleFromRunLoop(host->_lookup, runLoop, runLoopMode);			
 
 			/* A pending cancel source holds a reference to the host.  With no run
