@@ -12,12 +12,34 @@
 #include "CFNetServices.h"
 #include "dns_sd.h"
 #include <libkern/OSAtomic.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* extern */ const SInt32 kCFStreamErrorDomainNetServices = 10;
 /* extern */ const SInt32 kCFStreamErrorDomainMach = 11;
+
+// Private to Foundation, which declares the same (NSNetServices.m): what the public client callback cannot say, a
+// successful registration and the end of a resolution that found something. Set after CFNetServiceSetClient.
+enum {
+    _kCFNetServiceEventRegistered = 1,
+    _kCFNetServiceEventResolveFinished = 2,
+};
+typedef void (*_CFNetServiceEventCallBack)(CFNetServiceRef service, CFIndex event, void *info);
+
+enum {
+    kServiceIdle,
+    kServiceRegistering,
+    kServiceResolving,
+};
+
+// What belongs to one call of register or resolve, on the stack of that call: another thread may cancel it and start
+// the next one before a synchronous call is back
+typedef struct {
+    CFRunLoopRef syncLoop;        // NULL when the operation is asynchronous
+    CFStreamError error;          // what the call fails with
+} __CFNetServiceCall;
 
 // The client context, held by the service and by each callback that is running
 typedef struct {
@@ -97,13 +119,37 @@ static Boolean __CFNetServiceIsAbandoned(void *cf) {
 
 struct __CFNetService {
     CFRuntimeBase _base;
+    void *identifier;             // as in __CFNetServiceObject
+    CFIndex holds;
     CFStringRef domain;
     CFStringRef serviceType;
     CFStringRef name;
-    UInt32 port;
+    UInt32 port;                  // host byte order
     CFDataRef txtData;
-    DNSServiceRef service;
-    DNSServiceRef resolver;
+    CFStringRef targetHost;
+    CFMutableArrayRef addresses;
+
+    pthread_mutex_t lock;
+    __CFNetServiceClient *client;
+    _CFNetServiceEventCallBack eventCallback;
+    CFMutableArrayRef loops;      // run loops and modes the service is scheduled on, in pairs
+
+    int operation;
+    UInt32 generation;            // changes when an operation ends
+    __CFNetServiceCall *call;     // the running operation's, while it is being started or is synchronous
+    DNSServiceRef ref;            // the registration, the resolve or the address query
+    CFSocketRef socket;
+    CFRunLoopSourceRef source;
+    CFRunLoopTimerRef timer;
+
+    // Recorded by the DNS-SD replies
+    Boolean published;
+    Boolean newlyPublished;
+    Boolean replied;
+    Boolean addressQuery;
+    uint32_t replyInterface;
+    CFIndex newAddresses;
+    SInt32 failure;
 };
 
 struct __CFNetServiceMonitor {
@@ -136,6 +182,8 @@ struct __CFNetServiceBrowser {
     UInt32 generation;            // changes when a search ends
 };
 
+static void __CFNetServiceEnd(struct __CFNetService *service);
+
 static __CFNetServiceClient *__CFNetServiceClientCreate(void *callback, const CFNetServiceClientContext *context) {
     __CFNetServiceClient *client = malloc(sizeof(*client));
     if (client != NULL) {
@@ -160,15 +208,17 @@ static void __CFNetServiceClientDrop(__CFNetServiceClient *client) {
 
 static void __CFNetServiceDeallocate(CFTypeRef cf) {
     struct __CFNetService *service = (struct __CFNetService *)cf;
-    if (service->domain != NULL) {
-        CFRelease(service->domain);
+    __CFNetServiceForgetObject((__CFNetServiceObject *)service);
+    __CFNetServiceEnd(service);
+    __CFNetServiceClientDrop(service->client);
+    CFTypeRef owned[] = { service->domain, service->serviceType, service->name, service->txtData,
+                          service->targetHost, service->addresses, service->loops };
+    for (size_t i = 0; i < sizeof(owned) / sizeof(owned[0]); i++) {
+        if (owned[i] != NULL) {
+            CFRelease(owned[i]);
+        }
     }
-    if (service->serviceType != NULL) {
-        CFRelease(service->serviceType);
-    }
-    if (service->name != NULL) {
-        CFRelease(service->name);
-    }
+    pthread_mutex_destroy(&service->lock);
 }
 
 static void __CFNetServiceMonitorDeallocate(CFTypeRef cf) {
@@ -313,6 +363,14 @@ void _CFNetServiceRegisterMulticastLock(void (*lock)(), void (*unlock)()) {
 
 CFNetServiceRef CFNetServiceCreate(CFAllocatorRef alloc, CFStringRef domain, CFStringRef serviceType, CFStringRef name, UInt32 port) {
     struct __CFNetService *service = _CFNetServiceCreate(alloc);
+    if (service == NULL) {
+        return NULL;
+    }
+    memset((char *)service + sizeof(CFRuntimeBase), 0, sizeof(*service) - sizeof(CFRuntimeBase));
+    pthread_mutex_init(&service->lock, NULL);
+    __CFNetServiceRegisterObject((__CFNetServiceObject *)service);
+    service->addresses = CFArrayCreateMutable(alloc, 0, &kCFTypeArrayCallBacks);
+    service->loops = CFArrayCreateMutable(alloc, 0, &kCFTypeArrayCallBacks);
     if (domain != NULL) {
         service->domain = CFStringCreateCopy(alloc, domain);
     }
@@ -327,7 +385,17 @@ CFNetServiceRef CFNetServiceCreate(CFAllocatorRef alloc, CFStringRef domain, CFS
 }
 
 CFNetServiceRef CFNetServiceCreateCopy(CFAllocatorRef alloc, CFNetServiceRef service) {
-    return CFNetServiceCreate(alloc, service->domain, service->serviceType, service->name, service->port);
+    struct __CFNetService *original = (struct __CFNetService *)service;
+    pthread_mutex_lock(&original->lock);
+    struct __CFNetService *copy = (struct __CFNetService *)CFNetServiceCreate(alloc, original->domain, original->serviceType,
+                                                                              original->name, original->port);
+    if (copy != NULL) {
+        copy->txtData = original->txtData != NULL ? CFDataCreateCopy(alloc, original->txtData) : NULL;
+        copy->targetHost = original->targetHost != NULL ? CFStringCreateCopy(alloc, original->targetHost) : NULL;
+        CFArrayAppendArray(copy->addresses, original->addresses, CFRangeMake(0, CFArrayGetCount(original->addresses)));
+    }
+    pthread_mutex_unlock(&original->lock);
+    return copy;
 }
 
 CFStringRef CFNetServiceGetDomain(CFNetServiceRef theService) {
@@ -342,25 +410,10 @@ CFStringRef CFNetServiceGetName(CFNetServiceRef theService) {
     return theService->name;
 }
 
-static inline Boolean _CFUTF8String(const char **str, char *buffer, size_t sz, CFStringRef string) {
-    if (string == NULL) {
-        *str = NULL;
-        return true;
-    }
-    *str = CFStringGetCStringPtr(string, kCFStringEncodingUTF8);
-    if (*str == NULL) {
-        if (CFStringGetCString(string, buffer, sz, kCFStringEncodingUTF8)) {
-            *str = buffer;
-        }
-        if (*str == NULL) {
-            
-            return false;
-        }
-    }
-    return true;
-}
-
 #define BUFSIZE 256
+#define kServiceSyncMode CFSTR("CFNetServiceSynchronousMode")
+#define kServiceMaxAddresses 64      // the network chooses how many there are
+#define kServiceMaxSetTXTLength 1450 // what CFNetServiceSetTXTData is documented to take
 
 static void __CFNetServiceSetError(CFStreamError *error, CFIndex code) {
     if (error != NULL) {
@@ -381,6 +434,13 @@ static SInt32 __CFNetServiceErrorCode(DNSServiceErrorType error) {
     }
 }
 
+// Keeps the reason for the call that is waiting for it
+static void __CFNetServiceFail(struct __CFNetService *service, CFIndex code) {
+    if (service->call != NULL) {
+        __CFNetServiceSetError(&service->call->error, code);
+    }
+}
+
 // Names come from the network and need not be UTF-8: Latin-1 takes any bytes, so there is always a string
 static CFStringRef __CFNetServiceString(const char *bytes) {
     if (bytes == NULL) {
@@ -390,106 +450,96 @@ static CFStringRef __CFNetServiceString(const char *bytes) {
     return string != NULL ? string : CFStringCreateWithCString(NULL, bytes, kCFStringEncodingISOLatin1);
 }
 
-static void _CFNetServiceRegistered(DNSServiceRef sdRef, DNSServiceFlags flags, DNSServiceErrorType errorCode, const char *name, const char *regtype, const char *domain, void *context) {
-    CFNetServiceRef theService = (CFNetServiceRef)context;
-
-    CFRelease(theService); // balance registration
+// Takes over value. The old one may still be in use by the caller of a getter, so it lives until the pool drains.
+static void __CFNetServiceReplace(CFTypeRef *slot, CFTypeRef value) {
+    if (*slot != NULL) {
+        CFAutorelease(*slot);
+    }
+    *slot = value;
 }
 
-Boolean CFNetServiceRegisterWithOptions(CFNetServiceRef theService, CFOptionFlags options, CFStreamError *error) {
-    char nameBuffer[BUFSIZE];
-    char typeBuffer[BUFSIZE];
-    char domainBuffer[BUFSIZE];
-
-    const char *name = NULL;
-    const char *type = NULL;
-    const char *domain = NULL;
-
-    if (!_CFUTF8String(&name, (char *)nameBuffer, BUFSIZE, theService->name)) {
-        // TODO: populate error here
-        return false;
+static void __CFNetServiceCloseConnection(struct __CFNetService *service) {
+    if (service->source != NULL) {
+        if (service->call != NULL && service->call->syncLoop != NULL) {
+            CFRunLoopRemoveSource(service->call->syncLoop, service->source, kServiceSyncMode);
+        }
+        for (CFIndex i = 0; i + 1 < CFArrayGetCount(service->loops); i += 2) {
+            CFRunLoopRemoveSource((CFRunLoopRef)CFArrayGetValueAtIndex(service->loops, i), service->source,
+                                  (CFStringRef)CFArrayGetValueAtIndex(service->loops, i + 1));
+        }
+        CFRelease(service->source);
+        service->source = NULL;
     }
-    if (!_CFUTF8String(&type, (char *)typeBuffer, BUFSIZE, theService->serviceType)) {
-        // TODO: populate error here
-        return false;
+    if (service->socket != NULL) {
+        CFSocketInvalidate(service->socket);
+        CFRelease(service->socket);
+        service->socket = NULL;
     }
-    if (!_CFUTF8String(&domain, (char *)domainBuffer, BUFSIZE, theService->domain)) {
-        // TODO: populate error here
-        return false;
+    if (service->ref != NULL) {
+        DNSServiceRefDeallocate(service->ref);
+        service->ref = NULL;
     }
-    
-    uint16_t txtLen = 0;
-    const void *txtRecord = NULL;
-    if (theService->txtData != NULL) {
-        txtRecord = CFDataGetBytePtr(theService->txtData);
-        txtLen = CFDataGetLength(theService->txtData);
-    }
-    CFRetain(theService); // retain across registration
-    _CFNetServiceMulticastAquire();
-    DNSServiceErrorType err = DNSServiceRegister(&theService->service, 0, kDNSServiceInterfaceIndexAny, name, type, domain, NULL,
-                                                 htons(theService->port), txtLen, txtRecord, &_CFNetServiceRegistered, theService);
-
-    return err == kDNSServiceErr_NoError;
 }
 
-static void _CFNetServiceResolved(DNSServiceRef sdRef, DNSServiceFlags flags, uint32_t interfaceIndex, DNSServiceErrorType errorCode,
-                                  const char *fullname, const char *hosttarget, uint16_t port, uint16_t txtLen,
-                                  const unsigned char *txtRecord, void *context) {
-    CFNetServiceRef theService = (CFNetServiceRef)context;
-    CFRelease(theService); // balance resolve
-}
-
-Boolean CFNetServiceResolveWithTimeout(CFNetServiceRef theService, CFTimeInterval timeout, CFStreamError *error) {
-    char nameBuffer[BUFSIZE];
-    char typeBuffer[BUFSIZE];
-    char domainBuffer[BUFSIZE];
-
-    const char *name = NULL;
-    const char *type = NULL;
-    const char *domain = NULL;
-
-    if (!_CFUTF8String(&name, (char *)nameBuffer, BUFSIZE, theService->name)) {
-        // TODO: populate error here
-        return false;
+// Ends the registration or resolution, if any; nothing is told about it afterwards. Called with the lock held.
+static void __CFNetServiceEnd(struct __CFNetService *service) {
+    if (service->operation == kServiceIdle) {
+        return;
     }
-    if (!_CFUTF8String(&type, (char *)typeBuffer, BUFSIZE, theService->serviceType)) {
-        // TODO: populate error here
-        return false;
+    __CFNetServiceCloseConnection(service);
+    if (service->timer != NULL) {
+        CFRunLoopTimerInvalidate(service->timer);
+        CFRelease(service->timer);
+        service->timer = NULL;
     }
-    if (!_CFUTF8String(&domain, (char *)domainBuffer, BUFSIZE, theService->domain)) {
-        // TODO: populate error here
-        return false;
-    }
-
-    CFRetain(theService); // retain across resolution
-    _CFNetServiceMulticastAquire();
-    DNSServiceErrorType err = DNSServiceResolve(&theService->resolver, 0, kDNSServiceInterfaceIndexAny,
-                                                name, type, domain, &_CFNetServiceResolved, theService);
-    return err == kDNSServiceErr_NoError;
-}
-
-void CFNetServiceCancel(CFNetServiceRef theService) {
+    service->operation = kServiceIdle;
+    service->generation++;
+    service->newAddresses = 0;
+    service->published = service->newlyPublished = service->replied = false;
+    service->failure = 0;
+    service->call = NULL;
     _CFNetServiceMulticastRelinquish();
 }
 
+Boolean CFNetServiceRegisterWithOptions(CFNetServiceRef theService, CFOptionFlags options, CFStreamError *error) {
+    __CFNetServiceSetError(error, kCFNetServicesErrorUnknown); // not implemented
+    return false;
+}
+
+Boolean CFNetServiceResolveWithTimeout(CFNetServiceRef theService, CFTimeInterval timeout, CFStreamError *error) {
+    __CFNetServiceSetError(error, kCFNetServicesErrorUnknown); // not implemented
+    return false;
+}
+
+void CFNetServiceCancel(CFNetServiceRef theService) {
+    pthread_mutex_lock(&theService->lock);
+    if (theService->operation != kServiceIdle) {
+        CFRunLoopRef syncLoop = theService->call != NULL ? theService->call->syncLoop : NULL;
+        __CFNetServiceFail(theService, kCFNetServicesErrorCancel);
+        __CFNetServiceEnd(theService);
+        if (syncLoop != NULL) {
+            CFRunLoopWakeUp(syncLoop);
+        }
+    } else {
+        theService->generation++; // nothing that is still to be told survives a cancel
+    }
+    pthread_mutex_unlock(&theService->lock);
+}
+
 CFStringRef CFNetServiceGetTargetHost(CFNetServiceRef theService) {
-    return NULL;
+    return theService->targetHost;
 }
 
 SInt32 CFNetServiceGetPortNumber(CFNetServiceRef theService) {
-    return -1;
+    return (SInt32)theService->port;
 }
 
 CFArrayRef CFNetServiceGetAddressing(CFNetServiceRef theService) {
-    return NULL;
+    return CFArrayGetCount(theService->addresses) > 0 ? theService->addresses : NULL;
 }
 
 CFDataRef CFNetServiceGetTXTData(CFNetServiceRef theService) {
     return theService->txtData;
-}
-
-Boolean CFNetServiceSetTXTData(CFNetServiceRef theService, CFDataRef txtRecord) {
-    return false;
 }
 
 // A TXT record is a run of strings, each after a byte with its length
@@ -499,6 +549,24 @@ static Boolean __CFNetServiceTXTIsValid(const UInt8 *bytes, CFIndex length) {
         i += 1 + bytes[i];
     }
     return i == length;
+}
+
+Boolean CFNetServiceSetTXTData(CFNetServiceRef theService, CFDataRef txtRecord) {
+    CFIndex length = txtRecord != NULL ? CFDataGetLength(txtRecord) : 0;
+    if (txtRecord == NULL || length > kServiceMaxSetTXTLength || !__CFNetServiceTXTIsValid(CFDataGetBytePtr(txtRecord), length)) {
+        return false;
+    }
+    pthread_mutex_lock(&theService->lock);
+    Boolean set = theService->operation != kServiceResolving;
+    if (set && theService->ref != NULL) {
+        const void *bytes = length > 0 ? (const void *)CFDataGetBytePtr(txtRecord) : "";
+        set = DNSServiceUpdateRecord(theService->ref, NULL, 0, length > 0 ? (uint16_t)length : 1, bytes, 0) == kDNSServiceErr_NoError;
+    }
+    if (set) {
+        __CFNetServiceReplace((CFTypeRef *)&theService->txtData, CFDataCreateCopy(NULL, txtRecord));
+    }
+    pthread_mutex_unlock(&theService->lock);
+    return set;
 }
 
 // RFC 6763 6.4: a key is one or more printable ASCII characters other than '='
@@ -608,15 +676,63 @@ CFDataRef CFNetServiceCreateTXTDataWithDictionary(CFAllocatorRef alloc, CFDictio
 }
 
 Boolean CFNetServiceSetClient(CFNetServiceRef theService, CFNetServiceClientCallBack clientCB, CFNetServiceClientContext *clientContext) {
-    return false;
+    __CFNetServiceClient *client = NULL;
+    if (clientCB != NULL) {
+        if (clientContext == NULL || (client = __CFNetServiceClientCreate((void *)clientCB, clientContext)) == NULL) {
+            return false;
+        }
+    }
+    pthread_mutex_lock(&theService->lock);
+    __CFNetServiceClient *old = theService->client;
+    theService->client = client;
+    theService->eventCallback = NULL;
+    pthread_mutex_unlock(&theService->lock);
+    __CFNetServiceClientDrop(old);
+    return true;
+}
+
+void _CFNetServiceSetEventCallBack(CFNetServiceRef theService, _CFNetServiceEventCallBack callback) {
+    pthread_mutex_lock(&theService->lock);
+    theService->eventCallback = callback;
+    pthread_mutex_unlock(&theService->lock);
 }
 
 void CFNetServiceScheduleWithRunLoop(CFNetServiceRef theService, CFRunLoopRef runLoop, CFStringRef runLoopMode) {
-    _CFNetServiceMulticastAquire();
+    if (runLoop == NULL || runLoopMode == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&theService->lock);
+    CFArrayAppendValue(theService->loops, runLoop);
+    CFArrayAppendValue(theService->loops, runLoopMode);
+    if (theService->source != NULL) {
+        CFRunLoopAddSource(runLoop, theService->source, runLoopMode);
+    }
+    if (theService->timer != NULL) {
+        CFRunLoopAddTimer(runLoop, theService->timer, runLoopMode);
+    }
+    CFRunLoopWakeUp(runLoop);
+    pthread_mutex_unlock(&theService->lock);
 }
 
 void CFNetServiceUnscheduleFromRunLoop(CFNetServiceRef theService, CFRunLoopRef runLoop, CFStringRef runLoopMode) {
-    _CFNetServiceMulticastRelinquish();
+    if (runLoop == NULL || runLoopMode == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&theService->lock);
+    for (CFIndex i = 0; i + 1 < CFArrayGetCount(theService->loops); i += 2) {
+        if (CFArrayGetValueAtIndex(theService->loops, i) == runLoop && CFEqual(CFArrayGetValueAtIndex(theService->loops, i + 1), runLoopMode)) {
+            if (theService->source != NULL) {
+                CFRunLoopRemoveSource(runLoop, theService->source, runLoopMode);
+            }
+            if (theService->timer != NULL) {
+                CFRunLoopRemoveTimer(runLoop, theService->timer, runLoopMode);
+            }
+            CFArrayRemoveValueAtIndex(theService->loops, i + 1);
+            CFArrayRemoveValueAtIndex(theService->loops, i);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&theService->lock);
 }
 
 CFNetServiceMonitorRef CFNetServiceMonitorCreate(CFAllocatorRef alloc, CFNetServiceRef theService, CFNetServiceMonitorClientCallBack clientCB, CFNetServiceClientContext *clientContext) {
@@ -647,6 +763,18 @@ void CFNetServiceMonitorUnscheduleFromRunLoop(CFNetServiceMonitorRef monitor, CF
 // ---- the browser ----------------------------------------------------------------------------------------------
 
 #define kBrowserSyncMode CFSTR("CFNetServiceBrowserSynchronousMode")
+
+static inline Boolean _CFUTF8String(const char **str, char *buffer, size_t sz, CFStringRef string) {
+    *str = NULL;
+    if (string == NULL) {
+        return true;
+    }
+    if (!CFStringGetCString(string, buffer, sz, kCFStringEncodingUTF8)) {
+        return false;
+    }
+    *str = buffer;
+    return true;
+}
 
 // Calls the client of the browser (not with the lock held, the client may call back into the browser)
 static void __CFNetServiceBrowserNotify(struct __CFNetServiceBrowser *browser, CFOptionFlags flags, CFTypeRef what, CFStreamError *error) {
@@ -1094,11 +1222,11 @@ void CFNetServiceBrowserUnscheduleFromRunLoop(CFNetServiceBrowserRef browser, CF
 }
 
 Boolean CFNetServiceRegister(CFNetServiceRef theService, CFStreamError *error) {
-    return false;
+    return CFNetServiceRegisterWithOptions(theService, 0, error);
 }
 
 Boolean CFNetServiceResolve(CFNetServiceRef theService, CFStreamError *error) {
-    return false;
+    return CFNetServiceResolveWithTimeout(theService, 0, error);
 }
 
 CFStringRef CFNetServiceGetProtocolSpecificInformation(CFNetServiceRef theService) {
