@@ -544,6 +544,69 @@ static void _CFNetServiceRegistered(DNSServiceRef sdRef, DNSServiceFlags flags, 
     }
 }
 
+static void _CFNetServiceAddressed(DNSServiceRef sdRef, DNSServiceFlags flags, uint32_t interfaceIndex, DNSServiceErrorType errorCode,
+                                   const char *hostname, const struct sockaddr *address, uint32_t ttl, void *context) {
+    struct __CFNetService *service = (struct __CFNetService *)context;
+    if (errorCode == kDNSServiceErr_NoSuchRecord) {
+        return; // no address of one of the two families
+    }
+    if (errorCode != kDNSServiceErr_NoError) {
+        service->failure = __CFNetServiceErrorCode(errorCode);
+        return;
+    }
+    if (!(flags & kDNSServiceFlagsAdd) || address == NULL || CFArrayGetCount(service->addresses) >= kServiceMaxAddresses) {
+        return;
+    }
+    // The addresses carry the port of the service, ready for connect()
+    union { struct sockaddr_in v4; struct sockaddr_in6 v6; } copy;
+    size_t length;
+    memset(&copy, 0, sizeof(copy));
+    if (address->sa_family == AF_INET) {
+        length = sizeof(copy.v4);
+        memcpy(&copy.v4, address, length);
+        copy.v4.sin_len = length;
+        copy.v4.sin_port = htons(service->port);
+    } else if (address->sa_family == AF_INET6) {
+        length = sizeof(copy.v6);
+        memcpy(&copy.v6, address, length);
+        copy.v6.sin6_len = length;
+        copy.v6.sin6_port = htons(service->port);
+        if (IN6_IS_ADDR_LINKLOCAL(&copy.v6.sin6_addr) && copy.v6.sin6_scope_id == 0) {
+            copy.v6.sin6_scope_id = interfaceIndex;
+        }
+    } else {
+        return;
+    }
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)&copy, length);
+    if (data == NULL) {
+        return;
+    }
+    if (!CFArrayContainsValue(service->addresses, CFRangeMake(0, CFArrayGetCount(service->addresses)), data)) {
+        CFArrayAppendValue(service->addresses, data);
+        service->newAddresses++;
+    }
+    CFRelease(data);
+}
+
+static void _CFNetServiceResolved(DNSServiceRef sdRef, DNSServiceFlags flags, uint32_t interfaceIndex, DNSServiceErrorType errorCode,
+                                  const char *fullname, const char *hosttarget, uint16_t port, uint16_t txtLen,
+                                  const unsigned char *txtRecord, void *context) {
+    struct __CFNetService *service = (struct __CFNetService *)context;
+    if (service->replied) {
+        return; // the first interface that answers is enough
+    }
+    CFStringRef host = errorCode == kDNSServiceErr_NoError ? __CFNetServiceString(hosttarget) : NULL;
+    if (host == NULL) {
+        service->failure = __CFNetServiceErrorCode(errorCode);
+        return;
+    }
+    __CFNetServiceReplace((CFTypeRef *)&service->targetHost, host);
+    __CFNetServiceReplace((CFTypeRef *)&service->txtData, CFDataCreate(NULL, txtRecord, txtRecord != NULL ? txtLen : 0));
+    service->port = ntohs(port);
+    service->replied = true;
+    service->replyInterface = interfaceIndex;
+}
+
 static void __CFNetServiceSocketReady(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address, const void *data, void *info);
 
 static void __CFNetServiceAddSource(struct __CFNetService *service, CFRunLoopRef loop, CFStringRef mode) {
@@ -623,10 +686,47 @@ static void __CFNetServiceSocketReady(CFSocketRef socket, CFSocketCallBackType t
     if (service->ref != NULL && service->socket == socket) {
         if (DNSServiceProcessResult(service->ref) != kDNSServiceErr_NoError) {
             service->failure = kCFNetServicesErrorUnknown;
+        } else if (service->replied && service->addressQuery == false) {
+            // The host is known: ask for its addresses
+            __CFNetServiceCloseConnection(service);
+            service->addressQuery = true;
+            char host[kDNSServiceMaxDomainName];
+            if (!CFStringGetCString(service->targetHost, host, sizeof(host), kCFStringEncodingUTF8)
+                || DNSServiceGetAddrInfo(&service->ref, 0, service->replyInterface, 0, host, _CFNetServiceAddressed, service) != kDNSServiceErr_NoError
+                || !__CFNetServiceWatch(service)) {
+                service->failure = kCFNetServicesErrorUnknown;
+            }
         }
     }
     pthread_mutex_unlock(&service->lock);
     __CFNetServiceDeliver(service);
+    __CFNetServiceUnhold(service);
+}
+
+// The time for a resolution is up: a failure if it found nothing, otherwise it is simply over
+static void __CFNetServiceTimedOut(CFRunLoopTimerRef timer, void *info) {
+    struct __CFNetService *service = (struct __CFNetService *)__CFNetServiceFindObject(info);
+    if (service == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&service->lock);
+    if (service->timer != timer) {
+        pthread_mutex_unlock(&service->lock);
+        __CFNetServiceUnhold(service);
+        return;
+    }
+    Boolean found = CFArrayGetCount(service->addresses) > 0;
+    Boolean synchronous = service->call != NULL;
+    if (!found) {
+        __CFNetServiceFail(service, kCFNetServicesErrorTimeout);
+    }
+    __CFNetServiceEnd(service);
+    UInt32 generation = service->generation;
+    pthread_mutex_unlock(&service->lock);
+    if (!synchronous) {
+        __CFNetServiceNotify(service, generation, found ? _kCFNetServiceEventResolveFinished : 0,
+                             found ? 0 : kCFNetServicesErrorTimeout);
+    }
     __CFNetServiceUnhold(service);
 }
 
@@ -717,8 +817,39 @@ Boolean CFNetServiceRegisterWithOptions(CFNetServiceRef theService, CFOptionFlag
 }
 
 Boolean CFNetServiceResolveWithTimeout(CFNetServiceRef theService, CFTimeInterval timeout, CFStreamError *error) {
-    __CFNetServiceSetError(error, kCFNetServicesErrorUnknown); // not implemented
-    return false;
+    char name[BUFSIZE];
+    char type[BUFSIZE];
+    char domain[kDNSServiceMaxDomainName];
+
+    __CFNetServiceCall call;
+    if (!__CFNetServiceBegin(theService, kServiceResolving, &call, error)) {
+        return false;
+    }
+    CFArrayRemoveAllValues(theService->addresses);
+    if (!__CFNetServiceCString(theService->name, name, sizeof(name))
+        || !__CFNetServiceCString(theService->serviceType, type, sizeof(type))
+        || !__CFNetServiceCString(theService->domain, domain, sizeof(domain))) {
+        theService->failure = kCFNetServicesErrorBadArgument;
+    } else {
+        DNSServiceErrorType err = DNSServiceResolve(&theService->ref, 0, kDNSServiceInterfaceIndexAny, name, type, domain,
+                                                    &_CFNetServiceResolved, theService);
+        if (err != kDNSServiceErr_NoError) {
+            theService->ref = NULL;
+            theService->failure = __CFNetServiceErrorCode(err);
+        }
+    }
+    if (theService->ref != NULL && timeout > 0) {
+        CFRunLoopTimerContext context = { 0, theService->identifier, NULL, NULL, NULL };
+        theService->timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + timeout, 0, 0, 0, __CFNetServiceTimedOut, &context);
+        if (theService->timer != NULL && call.syncLoop != NULL) {
+            CFRunLoopAddTimer(call.syncLoop, theService->timer, kServiceSyncMode);
+        }
+        for (CFIndex i = 0; theService->timer != NULL && i + 1 < CFArrayGetCount(theService->loops); i += 2) {
+            CFRunLoopAddTimer((CFRunLoopRef)CFArrayGetValueAtIndex(theService->loops, i), theService->timer,
+                              (CFStringRef)CFArrayGetValueAtIndex(theService->loops, i + 1));
+        }
+    }
+    return __CFNetServiceRun(theService, &call, error);
 }
 
 void CFNetServiceCancel(CFNetServiceRef theService) {
