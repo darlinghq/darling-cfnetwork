@@ -6,6 +6,7 @@
 //
 
 #import "NSURLResponseInternal.h"
+#import "NSURLRequestInternal.h"
 #import <Foundation/NSString.h>
 #import <Foundation/NSDictionary.h>
 #import <Foundation/NSCoder.h>
@@ -127,7 +128,8 @@ static BOOL decodeResponseArchive(NSCoder *coder, BOOL http, NSArray *classes, N
             NSString *key = responseArchivePropertyKey(i);
             if (allowed != nil && [coder containsValueForKey:key])
             {
-                property = [coder decodeObjectOfClasses:allowed forKey:key];
+                // Property 0 is the URL; the check below still holds it to NSURL.
+                property = [coder decodeObjectOfClasses:i == 0 ? NSURLArchiveClasses(coder) : allowed forKey:key];
             }
         }
         else
@@ -180,7 +182,10 @@ static NSArray *httpResponseClasses(void)
     NSSet *number = [NSSet setWithObject:[NSNumber class]];
     NSSet *string = [NSSet setWithObject:[NSString class]];
     return [NSArray arrayWithObjects:[NSSet setWithObject:[NSURL class]], number, number, number,
-        [NSSet setWithObjects:[NSDictionary class], [NSString class], nil], string, string, nil];
+        // The archive holds the headers, and the MIME type after them, as mutable objects, which a strict
+        // unarchiver takes only by name.
+        [NSSet setWithObjects:[NSDictionary class], [NSMutableDictionary class], [NSString class], nil], string,
+        [NSSet setWithObjects:[NSString class], [NSMutableString class], nil], nil];
 }
 
 
