@@ -922,11 +922,16 @@ static Boolean __CFNetServiceTXTKeyIsValid(const UInt8 *bytes, CFIndex length) {
 
 CFDictionaryRef CFNetServiceCreateDictionaryWithTXTData(CFAllocatorRef alloc, CFDataRef txtRecord) {
     CFIndex length = txtRecord != NULL ? CFDataGetLength(txtRecord) : 0;
-    if (txtRecord == NULL || length > UINT16_MAX || !__CFNetServiceTXTIsValid(CFDataGetBytePtr(txtRecord), length)) {
+    // QUIRK: a zero-length record gives NULL, a truncated one an empty dictionary, and a key without '=' has
+    // kCFNull as its value. Black-box observation, macOS 26.7.3. Test: tests/cfnetservice-txt-record.c
+    if (length == 0 || length > UINT16_MAX) {
         return NULL;
     }
     const UInt8 *bytes = CFDataGetBytePtr(txtRecord);
     CFMutableDictionaryRef dictionary = CFDictionaryCreateMutable(alloc, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!__CFNetServiceTXTIsValid(bytes, length)) {
+        return dictionary;
+    }
     CFMutableSetRef seen = CFSetCreateMutable(alloc, 0, &kCFTypeSetCallBacks);
     for (CFIndex i = 0; i < length; i += 1 + bytes[i]) {
         const UInt8 *string = bytes + i + 1;
@@ -944,7 +949,7 @@ CFDictionaryRef CFNetServiceCreateDictionaryWithTXTData(CFAllocatorRef alloc, CF
         if (!CFSetContainsValue(seen, folded)) {
             CFSetAddValue(seen, folded);
             CFStringRef key = CFStringCreateWithBytes(alloc, string, keyLength, kCFStringEncodingASCII, false);
-            CFDataRef value = CFDataCreate(alloc, equals != NULL ? equals + 1 : string, equals != NULL ? bytes[i] - keyLength - 1 : 0);
+            CFTypeRef value = equals != NULL ? (CFTypeRef)CFDataCreate(alloc, equals + 1, bytes[i] - keyLength - 1) : CFRetain(kCFNull);
             CFDictionarySetValue(dictionary, key, value);
             CFRelease(key);
             CFRelease(value);
@@ -964,6 +969,13 @@ static Boolean __CFNetServiceTXTAppend(CFMutableDataRef record, CFTypeRef key, C
                             string, 254, &keyLength) != CFStringGetLength(key)
         || !__CFNetServiceTXTKeyIsValid(string, keyLength)) {
         return false;
+    }
+    // QUIRK: kCFNull writes the key alone (macOS 26.7.3). Test: tests/cfnetservice-txt-record.c
+    if (value == kCFNull) {
+        UInt8 length = (UInt8)keyLength;
+        CFDataAppendBytes(record, &length, 1);
+        CFDataAppendBytes(record, string, keyLength);
+        return true;
     }
     CFDataRef data = NULL;
     if (CFGetTypeID(value) == CFDataGetTypeID()) {
@@ -988,7 +1000,8 @@ static Boolean __CFNetServiceTXTAppend(CFMutableDataRef record, CFTypeRef key, C
 }
 
 CFDataRef CFNetServiceCreateTXTDataWithDictionary(CFAllocatorRef alloc, CFDictionaryRef keyValuePairs) {
-    if (keyValuePairs == NULL) {
+    // QUIRK: no data for an empty dictionary (macOS 26.7.3). Test: tests/cfnetservice-txt-record.c
+    if (keyValuePairs == NULL || CFDictionaryGetCount(keyValuePairs) == 0) {
         return NULL;
     }
     CFIndex count = CFDictionaryGetCount(keyValuePairs);
@@ -1005,10 +1018,6 @@ CFDataRef CFNetServiceCreateTXTDataWithDictionary(CFAllocatorRef alloc, CFDictio
         valid = __CFNetServiceTXTAppend(record, keys[i], keys[count + i]);
     }
     free(keys);
-    if (valid && count == 0) {
-        UInt8 empty = 0; // a TXT record holds at least one string
-        CFDataAppendBytes(record, &empty, 1);
-    }
     if (!valid || CFDataGetLength(record) > UINT16_MAX) {
         CFRelease(record);
         return NULL;

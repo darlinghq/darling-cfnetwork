@@ -61,11 +61,19 @@ static void runUntil(int *counter, int want, double seconds)
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
 }
 
+static void registerCallback(CFNetServiceRef service, CFStreamError *error, void *info)
+{
+}
+
 static void registerInChild(int ready_fd, int stop_fd)
 {
     CFStringRef name = CFStringCreateWithCString(NULL, want_name, kCFStringEncodingUTF8);
     CFNetServiceRef service = CFNetServiceCreate(NULL, CFSTR("local."), CFSTR("_cfnetresults._tcp"), name, 4343);
     CFStreamError error;
+    CFNetServiceClientContext context = { 0, NULL, NULL, NULL, NULL };
+    if (!CFNetServiceSetClient(service, registerCallback, &context))
+        _exit(2);
+    CFNetServiceScheduleWithRunLoop(service, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
     if (!CFNetServiceRegisterWithOptions(service, 0, &error))
         _exit(2);
     write(ready_fd, "r", 1);
