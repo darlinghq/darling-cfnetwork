@@ -107,7 +107,7 @@ static CFHostRef createHost(int family, const char *address, Boolean truncate)
 
     if (inet_pton(family, address, ip) != 1)
         return NULL;
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, truncate ? length - 1 : length);
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, truncate ? length - 5 : length);
     if (!data)
         return NULL;
     CFHostRef host = CFHostCreateWithAddress(kCFAllocatorDefault, data);
@@ -225,6 +225,7 @@ static void testLifecycle(const char *check, Boolean cancel, Boolean clear, Bool
         dispose(host);
 }
 
+// Cut into the address itself: a missing scope id alone is accepted.
 static void testBadLength(void)
 {
     CFHostRef host = createHost(AF_INET6, "::1", true);

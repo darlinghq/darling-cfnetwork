@@ -897,8 +897,8 @@ _CreateNameLookup(CFDataRef address, _CFHost* host) {
 	// QUIRK: the errors for an unusable sockaddr (EAI_FAMILY without a family,
 	// EAI_FAIL for sa_len 0, EAI_NONAME without a whole address) and the
 	// acceptance of data that ends after the address are not documented.
-	// Evidence: black-box observation on macOS 26.7.3 with IPv4 (tier 2); the
-	// IPv6 length is inferred. Test: tests/cfhost-reachability.c.
+	// Evidence: black-box observation on macOS 26.7.3 (tier 2).
+	// Test: tests/cfhost-names-of-address.c.
 	host->_error.error = EAI_FAMILY;
 	if (length < headerLength)
 		return NULL;
