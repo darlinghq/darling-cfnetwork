@@ -286,8 +286,9 @@ static const struct {
         return nil;
     }
 
-    NSURL *url = [coder decodeObjectOfClass:[NSURL class] forKey:@"NS.url"];
-    NSURL *mainDocumentURL = [coder decodeObjectOfClass:[NSURL class] forKey:@"NS.mainDocumentURL"];
+    NSSet *urlClasses = NSURLArchiveClasses(coder);
+    NSURL *url = [coder decodeObjectOfClasses:urlClasses forKey:@"NS.url"];
+    NSURL *mainDocumentURL = [coder decodeObjectOfClasses:urlClasses forKey:@"NS.mainDocumentURL"];
     // The mutable classes are accepted too: archives made elsewhere hold them (macOS writes the
     // header fields as an NSMutableDictionary), and a strict unarchiver accepts only the classes
     // named here, not their subclasses.
@@ -299,8 +300,8 @@ static const struct {
     NSString *cookiePartition = [coder decodeObjectOfClasses:[NSSet setWithObjects:[NSString class], [NSMutableString class], nil] forKey:@"NS.cookiePartitionIdentifier"];
     // An object of a class that isn't asked for is refused under secure coding, but a plain
     // property list value (a number, say) can come back whatever class is asked for.
-    if (([coder containsValueForKey:@"NS.url"] && url == nil) ||
-        ([coder containsValueForKey:@"NS.mainDocumentURL"] && mainDocumentURL == nil) ||
+    if (([coder containsValueForKey:@"NS.url"] && ![url isKindOfClass:[NSURL class]]) ||
+        ([coder containsValueForKey:@"NS.mainDocumentURL"] && ![mainDocumentURL isKindOfClass:[NSURL class]]) ||
         ([coder containsValueForKey:@"NS.HTTPMethod"] && method == nil) ||
         ([coder containsValueForKey:@"NS.HTTPBody"] && body == nil) ||
         ([coder containsValueForKey:@"NS.HTTPHeaders"] && headers == nil) ||
