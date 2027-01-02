@@ -124,13 +124,9 @@ CFURLProtectionSpaceAuthenticationSchemeType CFURLProtectionSpaceGetAuthenticati
     return space->scheme;
 }
 
-static void resolveDistinguishedNames(CFURLProtectionSpaceRef space) {
-    DEBUG_BREAK();
-}
-
 CFArrayRef CFURLProtectionSpaceGetDistinguishedNames(CFURLProtectionSpaceRef space) {
-    if (space->distinguishedNames == NULL) {
-        resolveDistinguishedNames(space);
+    if (space == NULL) {
+        return NULL;
     }
     return space->distinguishedNames;
 }
@@ -148,7 +144,8 @@ CFStringRef CFURLProtectionSpaceGetRealm(CFURLProtectionSpaceRef space) {
 }
 
 SecTrustRef CFURLProtectionSpaceGetServerTrust(CFURLProtectionSpaceRef space) {
-    DEBUG_BREAK();
+    // Server-trust challenges are not yet dispatched; return NULL instead of trapping.
+    (void)space;
     return NULL;
 }
 
@@ -161,6 +158,26 @@ Boolean CFURLProtectionSpaceIsProxy(CFURLProtectionSpaceRef space) {
 }
 
 Boolean CFURLProtectionSpaceReceivesCredentialSecurely(CFURLProtectionSpaceRef space) {
-    DEBUG_BREAK();
-    return false;
+    if (space == NULL) {
+        return false;
+    }
+    switch (space->serverType) {
+        case kCFURLProtectionSpaceServerHTTPS:
+        case kCFURLProtectionSpaceServerFTPS:
+            return true;
+        default:
+            break;
+    }
+    // The other spaces, all proxies among them, are secure when the scheme does not send the password itself
+    // (the answers of macOS 10.14.4 and 26.7.3 for every type and scheme).
+    switch (space->scheme) {
+        case kCFURLProtectionSpaceAuthenticationSchemeHTTPDigest:
+        case kCFURLProtectionSpaceAuthenticationSchemeNTLM:
+        case kCFURLProtectionSpaceAuthenticationSchemeNegotiate:
+        case kCFURLProtectionSpaceAuthenticationSchemeClientCertificateRequested:
+        case kCFURLProtectionSpaceAuthenticationSchemeServerTrustEvaluationRequested:
+            return true;
+        default:
+            return false;
+    }
 }

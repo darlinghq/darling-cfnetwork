@@ -6,7 +6,11 @@
 //
 
 #import "NSURLAuthenticationChallengeInternal.h"
+#import <Foundation/NSCoder.h>
 #import <Foundation/NSError.h>
+#import <Foundation/NSException.h>
+#import <Foundation/NSKeyedArchiver.h>
+#import <Foundation/NSSet.h>
 #import <Foundation/NSURLConnection.h>
 #import "NSURLCredentialInternal.h"
 #import "NSURLProtectionSpaceInternal.h"
@@ -14,12 +18,14 @@
 #import <CFNetwork/CFURLAuthChallenge.h>
 #import <Foundation/NSLegacyIvarAccess.h>
 
+@interface NSURLAuthenticationChallenge () <NSSecureCoding>
+@end
+
 @implementation NSURLAuthenticationChallenge
 
 + (BOOL)supportsSecureCoding
 {
-    DEBUG_BREAK();
-    return NO;
+    return YES;
 }
 
 - (void)dealloc
@@ -134,14 +140,48 @@
 
 - (id)initWithCoder:(NSCoder *)decoder
 {
-    [self release];
-    DEBUG_BREAK();
-    return nil;
+    if (![decoder allowsKeyedCoding])
+    {
+        [self release];
+        return nil;
+    }
+
+    NSURLProtectionSpace *space = [decoder decodeObjectOfClass:[NSURLProtectionSpace class] forKey:@"protectionSpace"];
+    NSURLCredential *credential = [decoder decodeObjectOfClass:[NSURLCredential class] forKey:@"proposedCredential"];
+    NSInteger previousFailureCount = [decoder decodeIntegerForKey:@"previousFailureCount"];
+    NSSet *responseClasses = [NSSet setWithObjects:[NSURLResponse class], [NSHTTPURLResponse class], nil];
+    NSURLResponse *response = [decoder decodeObjectOfClasses:responseClasses forKey:@"failureResponse"];
+    NSError *error = [decoder decodeObjectOfClass:[NSError class] forKey:@"error"];
+
+    if ((space != nil && ![space isKindOfClass:[NSURLProtectionSpace class]]) ||
+        (credential != nil && ![credential isKindOfClass:[NSURLCredential class]]) ||
+        (response != nil && ![response isKindOfClass:[NSURLResponse class]]) ||
+        (error != nil && ![error isKindOfClass:[NSError class]]))
+    {
+        [self release];
+        return nil;
+    }
+
+    return [self initWithProtectionSpace:space
+                      proposedCredential:credential
+                    previousFailureCount:previousFailureCount
+                         failureResponse:response
+                                   error:error
+                                  sender:nil];
 }
 
 - (void)encodeWithCoder:(NSCoder *)coder
 {
-    DEBUG_BREAK();
+    if (![coder allowsKeyedCoding])
+    {
+        [NSException raise:NSInvalidArchiveOperationException format:@"NSURLAuthenticationChallenge can only be encoded by a keyed archiver."];
+    }
+
+    [coder encodeObject:[self protectionSpace] forKey:@"protectionSpace"];
+    [coder encodeObject:[self proposedCredential] forKey:@"proposedCredential"];
+    [coder encodeInteger:[self previousFailureCount] forKey:@"previousFailureCount"];
+    [coder encodeObject:[self failureResponse] forKey:@"failureResponse"];
+    [coder encodeObject:[self error] forKey:@"error"];
 }
 
 @end
