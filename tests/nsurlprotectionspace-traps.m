@@ -23,6 +23,9 @@ extern CFURLResponseRef CFURLAuthChallengeGetResponse(CFURLAuthChallengeRef chal
 extern CFIndex CFURLAuthChallengeGetPreviousFailureCount(CFURLAuthChallengeRef challenge);
 extern CFErrorRef CFURLAuthChallengeGetError(CFURLAuthChallengeRef challenge);
 
+@interface NSURLAuthenticationChallenge (TestSecureCoding) <NSSecureCoding>
+@end
+
 @interface NonKeyedTestCoder : NSCoder
 @end
 
