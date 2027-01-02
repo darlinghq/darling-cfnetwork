@@ -246,6 +246,7 @@ static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStrea
 
 @interface __NSCFURLSessionDataTask () <_NSURLSessionCurlTransfer, NSStreamDelegate>
 - (void)_setBodyObserver:(void (^)(int64_t received, int64_t expected))observer;
+- (void)_tellBodyObserver;
 - (void)_receivedHeaderLine:(const char *)bytes length:(size_t)length;
 - (size_t)_receivedBody:(const char *)bytes length:(size_t)length;
 - (void)_uploadedBytes:(int64_t)uploaded;
@@ -2325,6 +2326,24 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     [old release];
 }
 
+// On the transport thread: tells the observer once more how much there is, unless the load is over.
+- (void)_tellBodyObserver
+{
+    if (_finished)
+        return;
+    int64_t received, expected;
+    void (^observer)(int64_t, int64_t);
+    @synchronized(self)
+    {
+        received = _countOfBytesReceived;
+        expected = _countOfBytesExpectedToReceive;
+        observer = [_bodyObserver retain];
+    }
+    if (observer != nil)
+        observer(received, expected);
+    [observer release];
+}
+
 - (void)_deliverData:(NSData *)data
 {
     if ([_storedData length] + [data length] > _storedDataLimit)
@@ -2959,14 +2978,29 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         [(__NSCFURLSessionDataTask *)_innerTask _setMetricsReportedByOwner];
         [(__NSCFURLSessionDataTask *)_innerTask _setDownloadTask:self];
         /* The delegate hears how far the download is; at most ten times a second, and
-           always the last piece. */
+           always the last piece, also when more may come. */
         if (_completionHandler == nil) {
             __block int64_t reported = 0;
             __block CFAbsoluteTime reportedAt = 0;
+            __block BOOL later = NO;
+            __NSCFURLSessionDataTask *innerTask = (__NSCFURLSessionDataTask *)_innerTask;
             [(__NSCFURLSessionDataTask *)_innerTask _setBodyObserver:^(int64_t received, int64_t expected) {
                 CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-                if (received != expected && now - reportedAt < 0.1)
+                if (received == reported)
                     return;
+                if (received != expected && now - reportedAt < 0.1)
+                {
+                    if (later)
+                        return;
+                    later = YES;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                        _NSURLSessionCurlPerform(^{
+                            later = NO;
+                            [innerTask _tellBodyObserver];
+                        });
+                    });
+                    return;
+                }
                 id delegate = [session _delegateForTask:self respondingTo:@selector(URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:)];
                 if (delegate == nil)
                     return;

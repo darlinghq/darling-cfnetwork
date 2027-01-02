@@ -9,6 +9,8 @@
 #import <Foundation/Foundation.h>
 #include <assert.h>
 
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+
 @interface LocalURLProtocol : NSURLProtocol
 @end
 
@@ -18,8 +20,6 @@
     return [[[request URL] host] isEqualToString:@"127.0.0.1"];
 }
 @end
-
-static void checkSettings(void) API_AVAILABLE(macos(13.0));
 
 static void checkSettings(void)
 {
@@ -76,8 +76,7 @@ static void checkSettings(void)
 int main(void)
 {
     @autoreleasepool {
-        if (@available(macOS 13.0, *))
-            checkSettings();
+        checkSettings();
     }
     return 0;
 }
