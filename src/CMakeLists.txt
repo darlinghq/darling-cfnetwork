@@ -112,6 +112,8 @@ set(cfnetwork_sources
 	URL/NSURLSessionTLS.c
 	URL/NSURLSessionHTTPAuth.c
 	URL/NSCFURLSessionWebSocketTask.m
+	URL/NSCFURLSessionStreamTask.m
+	URL/NSURLSessionWebSocketFrame.c
 	URL/NSURLSessionCurlErrors.m
 
 	HTTP/NSHTTPCookie.m

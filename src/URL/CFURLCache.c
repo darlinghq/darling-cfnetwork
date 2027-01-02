@@ -27,6 +27,8 @@ typedef struct {
     CFAbsoluteTime creationTime;
     CFAbsoluteTime hitTime;
     CFIndex hitCount;
+    // Added while the cache had no room on disk at all, so it takes none.
+    Boolean onlyInMemory;
 } CacheEntry;
 
 typedef struct _CFURLCache {
@@ -75,6 +77,7 @@ static void trimCacheEntries(_CFURLCache*);
 static void evictCacheEntryFromMemory(_CFURLCache*, CacheEntry*);
 static Boolean evictCacheEntriesToFitSize(_CFURLCache*, size_t, size_t);
 static Boolean evictCacheEntriesToFitResponse(_CFURLCache*, CFCachedURLResponseRef);
+static size_t entryDiskSize(CacheEntry*);
 
 static void cacheLog(_CFURLCache* cache, CFStringRef format, ...) CF_FORMAT_FUNCTION(2, 3);
 
@@ -477,11 +480,12 @@ Boolean _CFURLCacheAddCachedResponseForRequest(CFURLCacheRef cache,
         entry->creationTime = CFAbsoluteTimeGetCurrent();
         entry->request = CFURLRequestCreateCopy(kCFAllocatorDefault, request);
         entry->cachedResponse = (CFCachedURLResponseRef)CFRetain(cachedResponse);
+        entry->onlyInMemory = cache->diskCapacity == 0;
 
         CFCachedURLStoragePolicy policy = CFCachedURLResponseGetStoragePolicy(cachedResponse);
         // a cache without a directory keeps its entries in memory; its
         // file names would otherwise resolve against the working directory.
-        if (policy == CFURLCacheStorageAllowed && cache->path) {
+        if (policy == CFURLCacheStorageAllowed && cache->path && !entry->onlyInMemory) {
             if (!createCacheEntryPaths(cache, entry)) {
                 break;
             }
@@ -941,9 +945,13 @@ static void loadCacheEntries(_CFURLCache* cache) {
     CFRelease(filesToDelete);
 }
 
+static size_t entryDiskSize(CacheEntry* entry) {
+    return entry->onlyInMemory ? 0 : _CFCachedURLResponseGetDiskSize(entry->cachedResponse);
+}
+
 static void addCacheEntry(_CFURLCache* cache, CacheEntry* entry) {
     size_t memorySize = _CFCachedURLResponseGetMemorySize(entry->cachedResponse);
-    size_t diskSize = _CFCachedURLResponseGetDiskSize(entry->cachedResponse);
+    size_t diskSize = entryDiskSize(entry);
 
     cache->memoryUsage += memorySize;
     cache->diskUsage += diskSize;
@@ -959,7 +967,7 @@ static void addCacheEntry(_CFURLCache* cache, CacheEntry* entry) {
 
 static void removeCacheEntry(_CFURLCache* cache, CacheEntry* entry) {
     size_t memorySize = _CFCachedURLResponseGetMemorySize(entry->cachedResponse);
-    size_t diskSize = _CFCachedURLResponseGetDiskSize(entry->cachedResponse);
+    size_t diskSize = entryDiskSize(entry);
 
     cache->memoryUsage -= memorySize;
     cache->diskUsage -= diskSize;
@@ -1073,7 +1081,7 @@ static Boolean evictCacheEntriesToFitSize(_CFURLCache* cache,
                 removeEntry = true;
             }
             if (evictFromDisk &&
-                _CFCachedURLResponseGetDiskSize(entry->cachedResponse) > 0)
+                entryDiskSize(entry) > 0)
             {
                 removeEntry = true;
             }
@@ -1114,12 +1122,12 @@ static Boolean evictCacheEntriesToFitResponse(_CFURLCache* cache,
         return false;
     }
 
+    // A cache with a disk capacity of 0 keeps in memory what might also go to the disk.
+    Boolean onlyInMemory = policy == CFURLCacheStorageAllowedInMemoryOnly || cache->diskCapacity == 0;
     return evictCacheEntriesToFitSize(
         cache,
-        (policy == CFURLCacheStorageAllowedInMemoryOnly) ?
-            _CFCachedURLResponseGetMemorySize(cachedResponse) : 0,
-        (policy == CFURLCacheStorageAllowed) ?
-            _CFCachedURLResponseGetDiskSize(cachedResponse) : 0);
+        onlyInMemory ? _CFCachedURLResponseGetMemorySize(cachedResponse) : 0,
+        onlyInMemory ? 0 : _CFCachedURLResponseGetDiskSize(cachedResponse));
 }
 
 static void cacheLog(_CFURLCache* cache, CFStringRef format, ...) {

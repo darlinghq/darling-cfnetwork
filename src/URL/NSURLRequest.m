@@ -129,6 +129,16 @@ static NSTimeInterval defaultTimeout = 60.0;
     return CFURLRequestAllowsConstrainedNetworkAccess(_internal->request);
 }
 
+- (BOOL)allowsUltraConstrainedNetworkAccess
+{
+    return _CFURLRequestAllowsUltraConstrainedNetworkAccess(_internal->request);
+}
+
+- (BOOL)requiresDNSSECValidation
+{
+    return _CFURLRequestRequiresDNSSECValidation(_internal->request);
+}
+
 - (BOOL)allowsPersistentDNS
 {
     return CFURLRequestAllowsPersistentDNS(_internal->request);
@@ -236,7 +246,9 @@ static const struct {
     [coder encodeInteger:[self networkServiceType] forKey:@"NS.networkServiceType"];
     [coder encodeBool:[self allowsCellularAccess] forKey:@"NS.allowsCellularAccess"];
     [coder encodeBool:[self allowsExpensiveNetworkAccess] forKey:@"NS.allowsExpensiveNetworkAccess"];
+    [coder encodeBool:_CFURLRequestRequiresDNSSECValidation(_internal->request) forKey:@"NS.requiresDNSSECValidation"];
     [coder encodeBool:[self allowsConstrainedNetworkAccess] forKey:@"NS.allowsConstrainedNetworkAccess"];
+    [coder encodeBool:_CFURLRequestAllowsUltraConstrainedNetworkAccess(_internal->request) forKey:@"NS.allowsUltraConstrainedNetworkAccess"];
     // GUESS: the key names of these three are Darling's own, like the NS. keys above.
     [coder encodeBool:[self allowsPersistentDNS] forKey:@"NS.allowsPersistentDNS"];
     [coder encodeBool:[self assumesHTTP3Capable] forKey:@"NS.assumesHTTP3Capable"];
@@ -358,7 +370,9 @@ static const struct {
     {
         CFURLRequestSetAllowsConstrainedNetworkAccess(request, [coder decodeBoolForKey:@"NS.allowsConstrainedNetworkAccess"]);
     }
-    // Both default to NO, which is what -decodeBoolForKey: gives for a missing key.
+    // These flags default to NO, which is what -decodeBoolForKey: gives for a missing key.
+    _CFURLRequestSetAllowsUltraConstrainedNetworkAccess(request, [coder decodeBoolForKey:@"NS.allowsUltraConstrainedNetworkAccess"]);
+    _CFURLRequestSetRequiresDNSSECValidation(request, [coder decodeBoolForKey:@"NS.requiresDNSSECValidation"]);
     CFURLRequestSetAllowsPersistentDNS(request, [coder decodeBoolForKey:@"NS.allowsPersistentDNS"]);
     CFURLRequestSetAssumesHTTP3Capable(request, [coder decodeBoolForKey:@"NS.assumesHTTP3Capable"]);
     CFURLRequestSetCookiePartitionIdentifier(request, (CFStringRef)cookiePartition);
@@ -509,6 +523,7 @@ static const struct {
 
 // The getters are inherited from NSURLRequest; the setters are written out below.
 @dynamic allowsCellularAccess, allowsExpensiveNetworkAccess, allowsConstrainedNetworkAccess;
+@dynamic allowsUltraConstrainedNetworkAccess, requiresDNSSECValidation;
 @dynamic allowsPersistentDNS, assumesHTTP3Capable, cookiePartitionIdentifier, attribution;
 
 - (id)_initWithCFURLRequest:(CFURLRequestRef)req
@@ -557,6 +572,16 @@ static const struct {
 - (void)setAllowsConstrainedNetworkAccess:(BOOL)allow
 {
     CFURLRequestSetAllowsConstrainedNetworkAccess((CFMutableURLRequestRef)[self _CFURLRequest], allow);
+}
+
+- (void)setAllowsUltraConstrainedNetworkAccess:(BOOL)value
+{
+    _CFURLRequestSetAllowsUltraConstrainedNetworkAccess((CFMutableURLRequestRef)[self _CFURLRequest], value);
+}
+
+- (void)setRequiresDNSSECValidation:(BOOL)value
+{
+    _CFURLRequestSetRequiresDNSSECValidation((CFMutableURLRequestRef)[self _CFURLRequest], value);
 }
 
 - (void)setAllowsPersistentDNS:(BOOL)allow

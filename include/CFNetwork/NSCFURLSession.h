@@ -5,7 +5,8 @@
 #import "NSURLSessionTLS.h"
 #import "NSURLSessionUploadStream.h"
 
-@class _NSHSTSStorage, NSURLCredential, NSHTTPCookieStorage, NSURLSessionTaskMetrics, NSOperationQueue, NSString, NSData, NSSet, NSDictionary, NSMutableSet, NSMutableData, NSMutableArray, NSLock, NSHTTPURLResponse;
+@class NSNetService, NSOutputStream;
+@class _NSHSTSStorage, _NSURLSessionProtocolClient, NSMutableDictionary, NSURLCredential, NSHTTPCookieStorage, NSURLSessionTaskMetrics, NSOperationQueue, NSString, NSData, NSSet, NSDictionary, NSMutableSet, NSMutableData, NSMutableArray, NSLock, NSHTTPURLResponse;
 
 // Concrete classes behind the abstract NSURLSession API. Instance variables
 // live in these @interfaces so that the i386 (fragile ABI) build can lay them out.
@@ -36,6 +37,9 @@ __attribute__((visibility("hidden")))
     BOOL _allowsExpensiveNetworkAccess;
     BOOL _allowsConstrainedNetworkAccess;
     BOOL _requiresDNSSECValidation;
+    BOOL _allowsUltraConstrainedNetworkAccess;
+    BOOL _enablesEarlyData;
+    BOOL _usesClassicLoadingMode;
     NSURLSessionMultipathServiceType _multipathServiceType;
     BOOL _shouldUseExtendedBackgroundIdleMode;
     NSString *_sharedContainerIdentifier;
@@ -94,6 +98,8 @@ __attribute__((visibility("hidden")))
     NSUInteger _nextTaskIdentifier;
     // Nil without an Apple ID context, or with one that takes no part.
     id _appleIDStatusCodes;
+    // The transfers of each host, for HTTPMaximumConnectionsPerHost. Only touched on the transport thread.
+    NSMutableDictionary *_hosts;
 }
 
 - (id)initWithConfiguration:(NSURLSessionConfiguration *)configuration delegate:(id <NSURLSessionDelegate>)delegate delegateQueue:(NSOperationQueue *)queue;
@@ -108,6 +114,14 @@ __attribute__((visibility("hidden")))
 @interface _NSURLSessionTaskSettings : NSObject {
     BOOL _preconnect;
     BOOL _isTopLevelNavigation;
+    BOOL _prefersIncrementalDelivery;
+    int64_t _countOfBytesClientExpectsToSend;
+    int64_t _countOfBytesClientExpectsToReceive;
+    NSDate *_earliestBeginDate;
+    // Made when the program asks for it.
+    NSProgress *_progress;
+    NSProgress *_sendProgress;
+    NSProgress *_receiveProgress;
     NSURL *_siteForCookies;
     NSString *_storagePartitionIdentifier;
     int64_t _bytesPerSecondLimit;
@@ -119,6 +133,18 @@ __attribute__((visibility("hidden")))
 }
 @property BOOL preconnect;
 @property BOOL isTopLevelNavigation;
+@property BOOL prefersIncrementalDelivery;
+@property int64_t countOfBytesClientExpectsToSend;
+@property int64_t countOfBytesClientExpectsToReceive;
+@property (copy) NSDate *earliestBeginDate;
+// The progress object of the task; its first use makes it, with the state the task is in.
+- (NSProgress *)progressOfTask:(NSURLSessionTask *)task;
+// Brings the progress object, if there is one, to the state of the task.
+- (void)updateProgressOfTask:(NSURLSessionTask *)task;
+// The task has completed and can no longer be cancelled or paused. complete is YES if it did without an error.
+- (void)finishProgress:(BOOL)complete;
+// The task was cancelled.
+- (void)cancelProgress;
 @property (copy) NSURL *siteForCookies;
 @property (copy) NSString *storagePartitionIdentifier;
 @property int64_t bytesPerSecondLimit;
@@ -209,6 +235,28 @@ __attribute__((visibility("hidden")))
     int _doneCode;
     void (^_bodyObserver)(int64_t received, int64_t expected);
     _NSURLSessionTaskSettings *_settings;
+    BOOL _isUploadTask;
+
+    // The NSURLProtocol object that loads for the task instead of libcurl.
+    _NSURLSessionProtocolClient *_protocolClient;
+    BOOL _protocolDone;
+    NSError *_protocolError;
+
+    // The response to store in the cache when the task is done, and its body so far; nil if it is not stored.
+    NSURLResponse *_storedResponse;
+    NSMutableData *_storedData;
+    NSUInteger _storedDataLimit;
+
+    // The host whose connection the transfer uses or waits for, and what to do once it has one.
+    NSString *_connectionHost;
+    void (^_startWhenConnected)(void);
+
+    // A resumed download: what was received before, and the validator that it belongs to.
+    NSData *_resumePrefix;
+    NSString *_resumeValidator;
+    // The bytes of _resumePrefix the server went on after.
+    int64_t _resumedOffset;
+    BOOL _restartsWithoutRange;
 }
 
 - (id)_initWithSession:(__NSCFURLSession *)session request:(NSURLRequest *)request identifier:(NSUInteger)identifier completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler;
@@ -224,6 +272,16 @@ __attribute__((visibility("hidden")))
 // The task's body comes from the delegate, not from the request.
 - (void)_setStreamedUploadTask;
 - (void)_setTaskBody:(NSData *)body error:(NSError *)error;
+- (BOOL)_isUploadTask;
+- (BOOL)_loadsForDownloadTask;
+
+// The transfer has a connection to its host now.
+- (void)_connectionAvailable;
+
+- (void)_resumeAfterData:(NSData *)data validator:(NSString *)validator;
+- (int64_t)_resumedOffset;
+// The handler is called on the delegate queue, with nil if the download cannot be resumed.
+- (void)_cancelByProducingResumeData:(void (^)(NSData *resumeData))completionHandler;
 
 @end
 
@@ -249,6 +307,7 @@ __attribute__((visibility("hidden")))
 }
 
 - (id)_initWithSession:(__NSCFURLSession *)session request:(NSURLRequest *)request identifier:(NSUInteger)identifier completionHandler:(DownloadTaskCompletionHandler)completionHandler;
+- (void)_resumeAfterData:(NSData *)data validator:(NSString *)validator;
 
 @end
 
@@ -304,6 +363,41 @@ __attribute__((visibility("hidden")))
 
 @end
 
+__attribute__((visibility("hidden")))
+@interface __NSCFURLSessionStreamTask : NSURLSessionStreamTask {
+    __NSCFURLSession *_session;
+    NSString *_host;
+    NSInteger _port;
+    NSNetService *_service;
+    NSURLRequest *_request;
+    NSUInteger _taskIdentifier;
+    _NSURLSessionTaskSettings *_settings;
+
+    // Written under @synchronized(self).
+    NSString *_taskDescription;
+    NSURLSessionTaskState _state;
+    NSError *_error;
+    float _priority;
+    id <NSURLSessionTaskDelegate> _delegate;
+    NSUInteger _suspendCount;
+
+    // Only touched on the URL loader thread.
+    NSInputStream *_input;
+    NSOutputStream *_output;
+    // What is to be done on each side; an operation for both is in both.
+    NSMutableArray *_reads;
+    NSMutableArray *_writes;
+    CFAbsoluteTime _startDate;
+    // Why reads and writes fail from now on.
+    NSError *_failure;
+    BOOL _opened, _done, _secure;
+    BOOL _inputEnded, _readClosed, _writeClosed;
+}
+
+- (id)_initWithSession:(__NSCFURLSession *)session host:(NSString *)host port:(NSInteger)port service:(NSNetService *)service identifier:(NSUInteger)identifier;
+
+@end
+
 // The TLS versions the configuration sets, for _NSURLSessionTLSConfigure.
 __attribute__((visibility("hidden"))) _NSURLSessionTLSVersions _NSURLSessionTLSVersionsOfConfiguration(NSURLSessionConfiguration *configuration);
 
@@ -322,4 +416,4 @@ __attribute__((visibility("hidden"))) BOOL _NSURLSessionHasCookieHeader(NSURLSes
 // block on the transport thread.
 __attribute__((visibility("hidden"))) void _NSURLSessionGetCookieHeader(NSHTTPCookieStorage *storage, NSURLSessionTask *task, void (^block)(NSString *header));
 // Stores the cookies a response of the task's current request sets.
-__attribute__((visibility("hidden"))) void _NSURLSessionStoreResponseCookies(NSHTTPCookieStorage *storage, NSURLSessionTask *task, NSHTTPURLResponse *response);
+__attribute__((visibility("hidden"))) void _NSURLSessionStoreResponseCookies(NSURLSessionConfiguration *configuration, NSURLSessionTask *task, NSHTTPURLResponse *response);
