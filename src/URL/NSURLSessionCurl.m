@@ -247,8 +247,17 @@ void _NSURLSessionCurlPerform(void (^block)(void))
     write(wakeFds[1], &byte, 1);
 }
 
+// On macOS the connections of the URL loading system do not survive an exec; a
+// program that starts a helper does not hand them over.
+static int closeSocketOnExec(void *context, curl_socket_t socket, curlsocktype purpose)
+{
+    fcntl(socket, F_SETFD, FD_CLOEXEC);
+    return CURL_SOCKOPT_OK;
+}
+
 CURLMcode _NSURLSessionCurlAddHandle(CURL *easy)
 {
+    curlAPI.easy_setopt(easy, CURLOPT_SOCKOPTFUNCTION, closeSocketOnExec);
     return multiAPI.multi_add_handle(multi, easy);
 }
 
