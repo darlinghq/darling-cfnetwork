@@ -91,7 +91,9 @@ int main(void)
                 BOOL expectSecure = [proto isEqualToString:NSURLProtectionSpaceHTTPS]
                     || [method isEqualToString:NSURLAuthenticationMethodHTTPDigest]
                     || [method isEqualToString:NSURLAuthenticationMethodNTLM]
-                    || [method isEqualToString:NSURLAuthenticationMethodNegotiate];
+                    || [method isEqualToString:NSURLAuthenticationMethodNegotiate]
+                    || [method isEqualToString:NSURLAuthenticationMethodServerTrust]
+                    || [method isEqualToString:NSURLAuthenticationMethodClientCertificate];
                 if (secure != expectSecure)
                 {
                     allNonTrap = 0;
@@ -117,11 +119,18 @@ int main(void)
                          type:NSURLProtectionSpaceHTTPSProxy
                         realm:@"p"
          authenticationMethod:NSURLAuthenticationMethodHTTPBasic] autorelease];
-        check("HTTP proxy basic is not secure; HTTPS proxy basic is secure",
+        NSURLProtectionSpace *digestProxy = [[[NSURLProtectionSpace alloc]
+            initWithProxyHost:@"proxy.test"
+                         port:8080
+                         type:NSURLProtectionSpaceHTTPProxy
+                        realm:@"p"
+         authenticationMethod:NSURLAuthenticationMethodHTTPDigest] autorelease];
+        check("a proxy is secure by its scheme only, also an HTTPS proxy",
               [httpProxy isProxy] && ![httpProxy receivesCredentialSecurely]
               && [httpProxy serverTrust] == NULL && [httpProxy distinguishedNames] == nil
-              && [httpsProxy isProxy] && [httpsProxy receivesCredentialSecurely]
-              && [httpsProxy serverTrust] == NULL && [httpsProxy distinguishedNames] == nil);
+              && [httpsProxy isProxy] && ![httpsProxy receivesCredentialSecurely]
+              && [httpsProxy serverTrust] == NULL && [httpsProxy distinguishedNames] == nil
+              && [digestProxy receivesCredentialSecurely]);
 
         CFURLAuthChallengeRef cfChallenge = CFURLAuthChallengeCreateWithCFHTTPAuthentication(kCFAllocatorDefault, NULL);
         check("CFURLAuthChallenge getters return NULL/0 without trapping",

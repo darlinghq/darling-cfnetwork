@@ -164,16 +164,18 @@ Boolean CFURLProtectionSpaceReceivesCredentialSecurely(CFURLProtectionSpaceRef s
     switch (space->serverType) {
         case kCFURLProtectionSpaceServerHTTPS:
         case kCFURLProtectionSpaceServerFTPS:
-        case kCFURLProtectionSpaceProxyHTTPS:
             return true;
         default:
             break;
     }
-    // GUESS: challenge-response schemes that do not transmit plaintext passwords count as secure over HTTP/proxy.
+    // The other spaces, all proxies among them, are secure when the scheme does not send the password itself
+    // (the answers of macOS 10.14.4 and 26.7.3 for every type and scheme).
     switch (space->scheme) {
         case kCFURLProtectionSpaceAuthenticationSchemeHTTPDigest:
         case kCFURLProtectionSpaceAuthenticationSchemeNTLM:
         case kCFURLProtectionSpaceAuthenticationSchemeNegotiate:
+        case kCFURLProtectionSpaceAuthenticationSchemeClientCertificateRequested:
+        case kCFURLProtectionSpaceAuthenticationSchemeServerTrustEvaluationRequested:
             return true;
         default:
             return false;
