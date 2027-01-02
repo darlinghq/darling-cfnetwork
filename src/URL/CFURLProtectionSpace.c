@@ -124,13 +124,9 @@ CFURLProtectionSpaceAuthenticationSchemeType CFURLProtectionSpaceGetAuthenticati
     return space->scheme;
 }
 
-static void resolveDistinguishedNames(CFURLProtectionSpaceRef space) {
-    DEBUG_BREAK();
-}
-
 CFArrayRef CFURLProtectionSpaceGetDistinguishedNames(CFURLProtectionSpaceRef space) {
-    if (space->distinguishedNames == NULL) {
-        resolveDistinguishedNames(space);
+    if (space == NULL) {
+        return NULL;
     }
     return space->distinguishedNames;
 }
@@ -148,7 +144,8 @@ CFStringRef CFURLProtectionSpaceGetRealm(CFURLProtectionSpaceRef space) {
 }
 
 SecTrustRef CFURLProtectionSpaceGetServerTrust(CFURLProtectionSpaceRef space) {
-    DEBUG_BREAK();
+    // Server-trust challenges are not yet dispatched; return NULL instead of trapping.
+    (void)space;
     return NULL;
 }
 
@@ -161,6 +158,24 @@ Boolean CFURLProtectionSpaceIsProxy(CFURLProtectionSpaceRef space) {
 }
 
 Boolean CFURLProtectionSpaceReceivesCredentialSecurely(CFURLProtectionSpaceRef space) {
-    DEBUG_BREAK();
-    return false;
+    if (space == NULL) {
+        return false;
+    }
+    switch (space->serverType) {
+        case kCFURLProtectionSpaceServerHTTPS:
+        case kCFURLProtectionSpaceServerFTPS:
+        case kCFURLProtectionSpaceProxyHTTPS:
+            return true;
+        default:
+            break;
+    }
+    // GUESS: challenge-response schemes that do not transmit plaintext passwords count as secure over HTTP/proxy.
+    switch (space->scheme) {
+        case kCFURLProtectionSpaceAuthenticationSchemeHTTPDigest:
+        case kCFURLProtectionSpaceAuthenticationSchemeNTLM:
+        case kCFURLProtectionSpaceAuthenticationSchemeNegotiate:
+            return true;
+        default:
+            return false;
+    }
 }

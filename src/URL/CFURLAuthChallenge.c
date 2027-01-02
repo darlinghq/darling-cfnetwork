@@ -54,26 +54,26 @@ CFURLAuthChallengeRef CFURLAuthChallengeCreateWithCFHTTPAuthentication(CFAllocat
 }
 
 CFURLProtectionSpaceRef CFURLAuthChallengeGetProtectionSpace(CFURLAuthChallengeRef challenge) {
-    DEBUG_BREAK();
+    (void)challenge;
     return NULL;
 }
 
 CFURLCredentialRef CFURLAuthChallengeGetCredential(CFURLAuthChallengeRef challenge) {
-    DEBUG_BREAK();
+    (void)challenge;
     return NULL;
 }
 
 CFURLResponseRef CFURLAuthChallengeGetResponse(CFURLAuthChallengeRef challenge) {
-    DEBUG_BREAK();
+    (void)challenge;
     return NULL;
 }
 
 CFIndex CFURLAuthChallengeGetPreviousFailureCount(CFURLAuthChallengeRef challenge) {
-    DEBUG_BREAK();
+    (void)challenge;
     return 0;
 }
 
 CFErrorRef CFURLAuthChallengeGetError(CFURLAuthChallengeRef challenge) {
-    DEBUG_BREAK();
+    (void)challenge;
     return NULL;
 }
